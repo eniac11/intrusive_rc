@@ -1,6 +1,7 @@
 # Intrusive Reference counting smart pointer
 
-> [!WARN] This library is still experimental and has not been battle tested.
+> [!WARNING]
+> This library is still experimental and has not been battle tested.
 > 
 > As I use the library I will no doubt find many corner cases that will need to be handled.
 
