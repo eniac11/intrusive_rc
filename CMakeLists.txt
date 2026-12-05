@@ -22,7 +22,7 @@ target_sources(intrusive_rc
         PUBLIC
         FILE_SET public_headers
         TYPE HEADERS
-        BASE_DIRS include/rc
+        BASE_DIRS include
         FILES
         include/rc/rc.h
 )
@@ -64,6 +64,6 @@ install(
 )
 install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/intrusive_rc-config-version.cmake
-        ${CMAKE_INSTALL_LIBDIR}/cmake/intrusive_rc/intrusive_rc-config.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/intrusive_rc-config.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/intrusive_rc
 )
