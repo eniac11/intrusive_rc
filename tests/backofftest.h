@@ -16,12 +16,20 @@
 #pragma once
 #include "valgrind_detect.h"
 #include "sanitizer_detect.h"
+
 #include <gtest/gtest.h>
 
 enum class BackoffMode {
     Yield,
     SleepFor
 };
+
+inline void PrintTo(BackoffMode mode, std::ostream* os) {
+    switch (mode) {
+    case BackoffMode::Yield:   *os << "Yield"; break;
+    case BackoffMode::SleepFor: *os << "SleepFor"; break;
+    }
+}
 
 inline void thread_backoff(BackoffMode mode) {
     if (mode == BackoffMode::Yield) {

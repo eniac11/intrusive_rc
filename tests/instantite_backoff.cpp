@@ -15,10 +15,8 @@
 
 #include <gtest/gtest.h>
 #include "backofftest.h"
+
 INSTANTIATE_TEST_SUITE_P(
     BackoffStrategies,
     ContentionBackoffTest,
-    ::testing::Values(BackoffMode::Yield, BackoffMode::SleepFor),
-    [](const ::testing::TestParamInfo<BackoffMode>& info) {
-    return info.param == BackoffMode::Yield ? "Yield" : "SleepFor";
-    });
+    ::testing::Values(BackoffMode::Yield, BackoffMode::SleepFor));
