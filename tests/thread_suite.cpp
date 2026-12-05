@@ -16,20 +16,27 @@
 /**
  * @file thread_suite.cpp
  * @brief Dedicated multi-threaded stress and concurrency GoogleTest suite for
- *        rc::registry, rc::rc<T>, rc::locked_rc<T>, and rc::synchronized_rc<T>.
+ *        rc::registry, rc::rc<T>, rc::locked_rc<T>, rc::weak_rc<T>,
+ *        rc::synchronized_rc<T>, rc::enable_rc_from_this<T>, and
+ *        rc::*_pointer_cast.
  *
- * Designed to run cleanly under ThreadSanitizer (-fsanitize=thread) and
- * AddressSanitizer (-fsanitize=address) while stressing:
- *   1. High-contention strong_count CAS loops (copy, move, reset, locked::lock).
+ * Designed to run cleanly under ThreadSanitizer (-fsanitize=thread),
+ * AddressSanitizer (-fsanitize=address), and Valgrind (using parameterized
+ * ContentionBackoffTest / thread_backoff rather than raw std::thread::yield
+ * so cooperative/instrumented schedulers make deterministic progress) while
+ * stressing:
+ *   1. High-contention strong_count & m_cb_refs CAS loops (copy, move, reset,
+ *      locked::lock, weak::lock, dynamic_pointer_cast, enable_rc_from_this).
  *   2. Concurrent handle expiration (1 -> 0) vs. ~registry() (Case A & Case B).
  *   3. Concurrent make_rc / adopt_rc factory registration vs. ~registry().
  *   4. Re-entrant factory calls inside user constructors across threads.
  *   5. Many-reader / exclusive-writer shutdown serialization via synchronized_rc.
- *   6. Multi-resource pool churn and heterogeneous type-erased conversions.
+ *   6. Multi-consumer pipeline handoffs, weak_rc expiration, and self-handles.
  */
 
 #include <gtest/gtest.h>
 #include "backofftest.h"
+
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -45,7 +52,7 @@
 #include <utility>
 #include <vector>
 
-#include "rc.h"
+#include <rc/rc.h>
 
 namespace {
 
@@ -106,6 +113,21 @@ struct ReentrantParent {
         : child(reg.make_rc<ReentrantChild>(t)) {}
 };
 
+struct ThreadedSelfAwareBase : rc::enable_rc_from_this<ThreadedSelfAwareBase> {
+    virtual ~ThreadedSelfAwareBase() noexcept = default;
+    virtual void work() noexcept = 0;
+};
+
+struct ThreadedSelfAware final : ThreadedSelfAwareBase {
+    ThreadTrackedResource tracker;
+
+    explicit ThreadedSelfAware(int id) noexcept : tracker(id) {}
+
+    void work() noexcept override {
+        tracker.touch();
+    }
+};
+
 class RcThreadingSuite : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -121,13 +143,18 @@ protected:
 };
 
 // ============================================================================
-// 1. High-Contention Lock-Free Reference Count Churn
+// 1. High-Contention Lock-Free Reference Count Churn (`rc`, `locked_rc`,
+//    `weak_rc`, `*_pointer_cast`, `enable_rc_from_this`, & `rc<void>`)
 // ============================================================================
 
 TEST_F(RcThreadingSuite, HighContentionCopyMoveAndLockChurn) {
     rc::registry reg{rc::policy::no_exceptions};
     auto root = reg.make_rc<ThreadTrackedResource>(101);
+    auto poly_root = reg.make_rc<ThreadedSelfAware>(202);
+    rc::rc<ThreadedSelfAwareBase> base_root = poly_root;
     rc::locked_rc<ThreadTrackedResource> locked_root = root.locked();
+    rc::weak_rc<ThreadTrackedResource> weak_root = root.weak();
+    rc::weak_rc<ThreadedSelfAwareBase> weak_poly_root = base_root.weak();
 
     constexpr int kNumThreads = 8;
     constexpr int kIterations = 4000;
@@ -141,12 +168,13 @@ TEST_F(RcThreadingSuite, HighContentionCopyMoveAndLockChurn) {
             std::mt19937 rng(static_cast<uint32_t>(0x9E3779B9u + t));
             std::vector<rc::rc<ThreadTrackedResource>> local_handles(8);
             std::vector<rc::locked_rc<ThreadTrackedResource>> local_locked(8);
+            std::vector<rc::weak_rc<ThreadTrackedResource>> local_weak(8);
 
             start_barrier.arrive_and_wait();
 
             for (int i = 0; i < kIterations; ++i) {
                 const std::size_t slot = static_cast<std::size_t>(rng() % 8);
-                switch (rng() % 5) {
+                switch (rng() % 7) {
                 case 0: {
                     // Copy from root rc<T>
                     local_handles[slot] = root;
@@ -185,6 +213,29 @@ TEST_F(RcThreadingSuite, HighContentionCopyMoveAndLockChurn) {
                     EXPECT_EQ(erased.get(), local_handles[slot].get());
                     break;
                 }
+                case 5: {
+                    // Non-owning weak_rc<T> copy & lock promotion
+                    local_weak[slot] = weak_root;
+                    if (auto promoted = local_weak[slot].lock()) {
+                        promoted->touch();
+                        local_handles[slot] = std::move(promoted);
+                    }
+                    break;
+                }
+                case 6: {
+                    // Polymorphic dynamic_pointer_cast & enable_rc_from_this
+                    if (auto derived =
+                            rc::dynamic_pointer_cast<ThreadedSelfAware>(base_root)) {
+                        derived->work();
+                        if (auto self = derived->rc_from_this()) {
+                            self->work();
+                        }
+                    }
+                    if (auto poly_promoted = weak_poly_root.lock()) {
+                        poly_promoted->work();
+                    }
+                    break;
+                }
                 }
             }
         });
@@ -194,13 +245,22 @@ TEST_F(RcThreadingSuite, HighContentionCopyMoveAndLockChurn) {
         w.join();
     }
 
-    EXPECT_EQ(ThreadTrackedResource::alive.load(), 1);
+    EXPECT_EQ(ThreadTrackedResource::alive.load(), 2);
     EXPECT_GT(root->access_count.load(), 0u);
+    EXPECT_GT(poly_root->tracker.access_count.load(), 0u);
 
     root.reset();
     locked_root.reset();
+    EXPECT_TRUE(weak_root.expired());
+    EXPECT_FALSE(weak_root.lock());
+
+    poly_root.reset();
+    base_root.reset();
+    EXPECT_TRUE(weak_poly_root.expired());
+    EXPECT_FALSE(weak_poly_root.lock());
+
     EXPECT_EQ(ThreadTrackedResource::alive.load(), 0);
-    EXPECT_EQ(ThreadTrackedResource::destroyed.load(), 1);
+    EXPECT_EQ(ThreadTrackedResource::destroyed.load(), 2);
 }
 
 // ============================================================================
@@ -247,7 +307,6 @@ TEST_F(RcThreadingSuite, ConcurrentMakeRcAndAdoptRcStress) {
 
     // All temporary handles went out of scope -> every resource destroyed cleanly
     EXPECT_EQ(ThreadTrackedResource::alive.load(), 0);
-    // Per thread: ~83 single make_rc + ~83 adopt_rc + ~83 * 2 array elements
     EXPECT_GT(ThreadTrackedResource::constructed.load(), kNumThreads * kPerThreadOps);
     EXPECT_EQ(ThreadTrackedResource::constructed.load(),
               ThreadTrackedResource::destroyed.load());
@@ -288,19 +347,26 @@ TEST_F(RcThreadingSuite, MultiThreadHandleReleaseRacingWithRegistryDestruction) 
     constexpr int kRounds = 100;
     constexpr int kReleaserThreads = 4;
     constexpr int kHandlesPerThread = 16;
+    constexpr int kArraysPerThread = 4;
 
     for (int round = 0; round < kRounds; ++round) {
         auto reg = std::make_unique<rc::registry>(rc::policy::no_exceptions);
 
-        // Create buckets of independent resources so some hit Case A (registry
-        // destroys) and others hit Case B (handle transitions 1 -> 0 right as
-        // ~registry() snapshots m_blocks).
+        // Create buckets of independent single and array resources so some hit
+        // Case A (registry destroys) and others hit Case B (handle transitions
+        // 1 -> 0 right as ~registry() snapshots m_blocks).
         std::vector<std::vector<rc::rc<ThreadTrackedResource>>> buckets(kReleaserThreads);
+        std::vector<std::vector<rc::rc<ThreadTrackedResource[]>>> arr_buckets(kReleaserThreads);
         for (int t = 0; t < kReleaserThreads; ++t) {
             buckets[t].reserve(kHandlesPerThread);
+            arr_buckets[t].reserve(kArraysPerThread);
             for (int i = 0; i < kHandlesPerThread; ++i) {
                 buckets[t].push_back(
                     reg->make_rc<ThreadTrackedResource>(t * 100 + i));
+            }
+            for (int a = 0; a < kArraysPerThread; ++a) {
+                arr_buckets[t].push_back(
+                    reg->make_rc<ThreadTrackedResource[]>(2));
             }
         }
 
@@ -313,6 +379,9 @@ TEST_F(RcThreadingSuite, MultiThreadHandleReleaseRacingWithRegistryDestruction) 
                 race_barrier.arrive_and_wait();
                 for (auto& h : buckets[t]) {
                     h.reset();
+                }
+                for (auto& ah : arr_buckets[t]) {
+                    ah.reset();
                 }
             });
         }
@@ -421,10 +490,14 @@ TEST_P(ContentionBackoffTest, SynchronizedRcManyReadersExclusiveShutdownStress) 
 
         constexpr int kPoolSize = 4;
         std::vector<rc::synchronized_rc<ThreadTrackedResource>> pool;
+        std::vector<rc::weak_rc<ThreadTrackedResource>> observers;
         pool.reserve(kPoolSize);
+        observers.reserve(kPoolSize);
         for (int i = 0; i < kPoolSize; ++i) {
             pool.emplace_back(
                 reg->make_rc<ThreadTrackedResource>(i), subsystem_mtx);
+            observers.push_back(pool.back().weak());
+            ASSERT_FALSE(observers.back().expired());
         }
 
         std::atomic<bool> shutdown_done{false};
@@ -471,6 +544,10 @@ TEST_P(ContentionBackoffTest, SynchronizedRcManyReadersExclusiveShutdownStress) 
             r.join();
         }
 
+        for (const auto& obs : observers) {
+            EXPECT_TRUE(obs.expired());
+            EXPECT_FALSE(obs.lock());
+        }
         EXPECT_GT(total_reads.load(), 0u);
         EXPECT_EQ(ThreadTrackedResource::alive.load(), 0);
         EXPECT_EQ(ThreadTrackedResource::double_destroy_detected.load(), 0);
@@ -539,7 +616,7 @@ TEST_P(ContentionBackoffTest, CrossThreadPipelineHandoffWithAsyncShutdown) {
                         std::move(next_item), pipeline_mtx};
                     guarded.with([&](ThreadTrackedResource& res) {
                         res.touch();
-                        processed_items.fetch_add(1, std::memory_order_relaxed);
+                        processed_items.fetch_add(1, std::memory_order_release);
                     });
                 } else {
                     thread_backoff(backoff_mode);
@@ -548,8 +625,12 @@ TEST_P(ContentionBackoffTest, CrossThreadPipelineHandoffWithAsyncShutdown) {
         });
     }
 
-    // Mid-flight asynchronous subsystem shutdown
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // Wait deterministically until consumers have processed at least 1 item
+    // before triggering mid-flight asynchronous subsystem shutdown (avoids
+    // fixed sleep_for races under Valgrind/TSan/ASan).
+    while (processed_items.load(std::memory_order_acquire) < 1) {
+        thread_backoff(backoff_mode);
+    }
     {
         std::unique_lock shutdown_guard(pipeline_mtx);
         reg.reset();
@@ -565,5 +646,101 @@ TEST_P(ContentionBackoffTest, CrossThreadPipelineHandoffWithAsyncShutdown) {
     EXPECT_EQ(ThreadTrackedResource::alive.load(), 0);
     EXPECT_EQ(ThreadTrackedResource::double_destroy_detected.load(), 0);
 }
+
+// ============================================================================
+// 6. Concurrent `weak_rc<T>::lock()`, `dynamic_pointer_cast`, &
+//    `enable_rc_from_this<T>` Racing Against Expiration & Shutdown
+// ============================================================================
+
+TEST_P(ContentionBackoffTest, WeakRcLockAndEnableRcFromThisRaceWithShutdown) {
+    BackoffMode backoff_mode = GetParam();
+    constexpr int kRounds = 48;
+    constexpr int kObserverThreads = 4;
+
+    for (int round = 0; round < kRounds; ++round) {
+        std::shared_mutex shutdown_mtx;
+        auto reg = std::make_unique<rc::registry>(rc::policy::no_exceptions);
+
+        rc::rc<ThreadedSelfAwareBase> obj1 =
+            reg->make_rc<ThreadedSelfAware>(round);
+        ASSERT_TRUE(obj1);
+
+        rc::weak_rc<ThreadedSelfAwareBase> observer = obj1->weak_from_this();
+        ASSERT_FALSE(observer.expired());
+
+        std::barrier phase1_barrier{kObserverThreads + 1};
+        std::barrier phase2_barrier{kObserverThreads + 1};
+        std::vector<std::thread> observers;
+        observers.reserve(kObserverThreads);
+
+        for (int t = 0; t < kObserverThreads; ++t) {
+            observers.emplace_back([&] {
+                // Phase 1: Race observer.lock(), dynamic_pointer_cast, and
+                // rc_from_this() against obj1.reset() while shutdown_mtx
+                // prevents uncoordinated ~registry() invalidation mid-deref.
+                phase1_barrier.arrive_and_wait();
+                for (int i = 0; i < 64; ++i) {
+                    std::shared_lock lock(shutdown_mtx);
+                    if (auto pinned = observer.lock()) {
+                        pinned->work();
+                        if (auto derived =
+                                rc::dynamic_pointer_cast<ThreadedSelfAware>(
+                                    pinned)) {
+                            derived->tracker.touch();
+                        }
+                        if (auto self = pinned->rc_from_this()) {
+                            self->work();
+                        }
+                    } else {
+                        break;
+                    }
+                    if ((i & 7) == 0) {
+                        thread_backoff(backoff_mode);
+                    }
+                }
+
+                // Phase 2: Race lock-free observer.lock() promotions and
+                // handle drops directly against uncoordinated ~registry()
+                // teardown (verifying zero 0->1 resurrections or cb races).
+                phase2_barrier.arrive_and_wait();
+                for (int i = 0; i < 64; ++i) {
+                    auto pinned = observer.lock();
+                    if (!pinned) {
+                        break;
+                    }
+                    if ((i & 7) == 0) {
+                        thread_backoff(backoff_mode);
+                    }
+                }
+            });
+        }
+
+        // Phase 1: Drop strong handle while observers promote & call rc_from_this
+        phase1_barrier.arrive_and_wait();
+        obj1.reset();
+
+        // Phase 2: Create a second resource and destroy registry mid-flight
+        rc::rc<ThreadedSelfAwareBase> obj2;
+        {
+            std::unique_lock lock(shutdown_mtx);
+            obj2 = reg->make_rc<ThreadedSelfAware>(round + 1000);
+            ASSERT_TRUE(obj2);
+            observer = obj2->weak_from_this();
+        }
+        phase2_barrier.arrive_and_wait();
+        obj2.reset();
+        reg.reset();
+
+        for (auto& th : observers) {
+            th.join();
+        }
+
+        EXPECT_TRUE(observer.expired());
+        EXPECT_FALSE(observer.lock());
+        EXPECT_EQ(ThreadTrackedResource::alive.load(), 0);
+        EXPECT_EQ(ThreadTrackedResource::double_destroy_detected.load(), 0);
+    }
+}
+
 
 } // namespace

@@ -3,17 +3,18 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 /**
- * @file rc/rc.hpp
+ * @file rc/rc.h
  * @brief Generic intrusive reference-counted smart handles (`rc::rc<T>`,
- *        `rc::locked_rc<T>`, `rc::synchronized_rc<T>`) coordinated by a central
- *        non-blocking `rc::registry`.
+ *        `rc::locked_rc<T>`, `rc::weak_rc<T>`, `rc::synchronized_rc<T>`, and
+ *        `rc::enable_rc_from_this<T>`) coordinated by a central non-blocking
+ *        `rc::registry`.
  *
  * @details
- * Provides smart-pointer ergonomics mirroring standard C++ (`std::shared_ptr`)
- * while enabling a central `rc::registry` to coordinate deterministic,
- * strictly non-blocking shutdown. Unlike `std::weak_ptr<T>`, `rc::locked_rc<T>`
- * participates in `strong_count` during normal operation and acts as a
- * pre-access validity gate via `.lock()`.
+ * Provides smart-pointer ergonomics mirroring standard C++ (`std::shared_ptr`
+ * and `std::weak_ptr`) while enabling a central `rc::registry` to coordinate
+ * deterministic, strictly non-blocking shutdown. Unlike `rc::weak_rc<T>` (which
+ * is non-owning), `rc::locked_rc<T>` participates in `strong_count` during
+ * normal operation and acts as a pre-access validity gate via `.lock()`.
  */
 
 #pragma once
@@ -73,11 +74,27 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/**
+ * @brief Exception thrown when `rc_from_this()` is called on an object not
+ *        currently owned by a valid control block.
+ */
+class bad_weak_rc : public std::runtime_error {
+public:
+    bad_weak_rc()
+        : std::runtime_error("rc::enable_rc_from_this::rc_from_this failed") {}
+};
+
 template <class T>
 class rc;
 
 template <class T>
 class locked_rc;
+
+template <class T>
+class weak_rc;
+
+template <class T>
+class enable_rc_from_this;
 
 template <class T, class Mutex = std::shared_mutex>
 class synchronized_rc;
@@ -115,6 +132,47 @@ concept compatible_pointer =
      std::convertible_to<U*, T*>) ||
     ((std::is_array_v<U> || std::is_array_v<T>) &&
      std::convertible_to<U(*), T(*)>);
+
+/**
+ * @brief Constrains handle types eligible for `rc::*_pointer_cast`.
+ */
+template <class T, class U>
+concept castable_handle_types =
+    (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+    (!std::is_function_v<T>) && (!std::is_function_v<U>);
+
+/**
+ * @brief Non-templated marker base enabling fast compile-time filtering for
+ *        `enable_rc_from_this<T>` detection inside `registry::register_block`.
+ */
+struct enable_rc_from_this_base {};
+
+/**
+ * @brief Friend helper deducing unambiguous, public `enable_rc_from_this<U>`
+ *        base subobjects (including polymorphic `Derived -> Base` hierarchies)
+ *        with a SFINAE ellipsis fallback for private or ambiguous inheritance.
+ */
+struct enable_rc_from_this_access {
+    template <class T, class Source>
+        requires requires(Source* s) {
+            static_cast<const enable_rc_from_this<
+                typename Source::rc_from_this_type>*>(s);
+        }
+    static void bind(const rc<T>& handle, Source* ptr) noexcept {
+        using base_type =
+            enable_rc_from_this<typename Source::rc_from_this_type>;
+        const auto* base = static_cast<const base_type*>(ptr);
+        if (base != nullptr && base->m_weak_this.expired()) {
+            // Strip top-level cv from T when binding m_weak_this so
+            // make_rc<const Derived>() / adopt_rc<const Derived>() can bind
+            // mutable weak_rc<Base> m_weak_this while keeping external handles
+            // const-qualified.
+            base->m_weak_this = const_pointer_cast<std::remove_cv_t<T>>(handle);
+        }
+    }
+
+    static void bind(...) noexcept {}
+};
 
 /**
  * @brief Type-erased, lock-free control block managing both resource lifetime
@@ -164,6 +222,21 @@ public:
      */
     [[nodiscard]] bool is_valid() const noexcept {
         return (m_state.load(std::memory_order_acquire) >> strong_shift) > 0;
+    }
+
+    /**
+     * @brief Returns the current `strong_count` (0 if expired or shut down).
+     */
+    [[nodiscard]] std::size_t strong_count() const noexcept {
+        return static_cast<std::size_t>(
+            m_state.load(std::memory_order_acquire) >> strong_shift);
+    }
+
+    /**
+     * @brief Atomically increments `m_cb_refs` for `weak_rc<T>` observers.
+     */
+    void add_cb_ref() noexcept {
+        m_cb_refs.fetch_add(1, std::memory_order_relaxed);
     }
 
     /**
@@ -340,7 +413,7 @@ public:
      * @param count Number of elements to construct.
      * @return Pointer to the initialized control block.
      */
-   [[nodiscard]] static  array_in_place_control_block*
+    [[nodiscard]] static array_in_place_control_block*
     create_default(registry* reg, policy p, std::size_t count) {
         const std::size_t total = header_bytes() + sizeof(Element) * count;
         void* mem = ::operator new(total, std::align_val_t{block_alignment});
@@ -377,7 +450,7 @@ public:
      * @param value Exemplar value copied into each element.
      * @return Pointer to the initialized control block.
      */
-    [[nodiscard]] static  array_in_place_control_block*
+    [[nodiscard]] static array_in_place_control_block*
     create_fill(registry* reg, policy p, std::size_t count,
                 const Element& value) {
         const std::size_t total = header_bytes() + sizeof(Element) * count;
@@ -499,6 +572,9 @@ class rc {
     template <class U>
     friend class locked_rc;
 
+    template <class U>
+    friend class weak_rc;
+
     friend class registry;
 
 public:
@@ -510,6 +586,34 @@ public:
 
     /// @brief Constructs an empty `rc<T>` handle from `nullptr`.
     constexpr rc(std::nullptr_t) noexcept {}
+
+    /**
+     * @brief Aliasing copy constructor: shares ownership with @p r while
+     *        storing @p ptr as the managed element pointer.
+     */
+    template <class U>
+    rc(const rc<U>& r, element_type* ptr) noexcept : m_policy(r.m_policy) {
+        if (r.m_cb != nullptr && r.m_cb->try_add_strong()) {
+            m_cb = r.m_cb;
+            m_ptr = ptr;
+        }
+    }
+
+    /**
+     * @brief Aliasing move constructor: transfers ownership from @p r with zero
+     *        atomic reference-count traffic while storing @p ptr.
+     */
+    template <class U>
+    rc(rc<U>&& r, element_type* ptr) noexcept
+        : m_cb(std::exchange(r.m_cb, nullptr)),
+          m_ptr(ptr),
+          m_policy(r.m_policy) {
+        r.m_ptr = nullptr;
+        if (m_cb != nullptr && !m_cb->is_valid()) {
+            std::exchange(m_cb, nullptr)->release_cb_ref();
+            m_ptr = nullptr;
+        }
+    }
 
     /**
      * @brief Copy-constructs a handle, atomically incrementing `strong_count`
@@ -613,16 +717,24 @@ public:
     }
 
     /**
-     * @brief Checks whether this handle refers to a currently valid resource.
-     * @return `true` if non-empty and `strong_count > 0`; `false` otherwise.
+     * @brief Returns the invalid-access policy associated with this handle.
      */
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return m_cb != nullptr && m_cb->is_valid();
+    [[nodiscard]] policy get_policy() const noexcept {
+        return m_policy;
     }
 
     /**
-     * @brief Returns the managed raw pointer, or `nullptr` if empty or
-     *        invalidated by registry shutdown.
+     * @brief Checks whether this handle refers to a currently valid, non-null
+     *        resource.
+     * @return `true` if `get() != nullptr`; `false` otherwise.
+     */
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid();
+    }
+
+    /**
+     * @brief Returns the managed raw pointer, or `nullptr` if empty,
+     *        null-aliased, or invalidated by registry shutdown.
      * @return Pointer to `element_type`, preserving pointee cv-qualification.
      */
     [[nodiscard]] element_type* get() const noexcept {
@@ -632,29 +744,29 @@ public:
     /**
      * @brief Member access operator for single-object handles.
      * @return Raw pointer to the managed object.
-     * @throws invalid_resource_access If invalid under `policy::exceptions`.
-     * @warning Undefined Behavior if invalid under `policy::no_exceptions`.
+     * @throws invalid_resource_access If null or invalid under `policy::exceptions`.
+     * @warning Undefined Behavior if null or invalid under `policy::no_exceptions`.
      */
     [[nodiscard]] element_type* operator->() const
         requires(!std::is_array_v<T> && !std::is_void_v<T>)
     {
         if (m_policy == policy::exceptions) {
-            if (m_cb == nullptr || !m_cb->is_valid()) {
+            if (m_ptr == nullptr || m_cb == nullptr || !m_cb->is_valid()) {
                 throw invalid_resource_access(
-                    "Attempted to dereference an invalid or shut-down rc<T>");
+                    "Attempted to dereference a null, invalid, or shut-down rc<T>");
             }
             return m_ptr;
         }
-        assert(m_cb != nullptr && m_cb->is_valid() &&
-               "Dereferencing invalid rc<T>");
+        assert(m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid() &&
+               "Dereferencing null or invalid rc<T>");
         return m_ptr;
     }
 
     /**
      * @brief Indirection operator for single-object handles.
      * @return Reference to the managed object.
-     * @throws invalid_resource_access If invalid under `policy::exceptions`.
-     * @warning Undefined Behavior if invalid under `policy::no_exceptions`.
+     * @throws invalid_resource_access If null or invalid under `policy::exceptions`.
+     * @warning Undefined Behavior if null or invalid under `policy::no_exceptions`.
      */
     [[nodiscard]] std::add_lvalue_reference_t<element_type> operator*() const
         requires(!std::is_array_v<T> && !std::is_void_v<T>)
@@ -667,22 +779,22 @@ public:
      *        array handles.
      * @param idx Zero-based element index.
      * @return Reference to the element at index @p idx.
-     * @throws invalid_resource_access If invalid under `policy::exceptions`.
-     * @warning Undefined Behavior if invalid under `policy::no_exceptions`.
+     * @throws invalid_resource_access If null or invalid under `policy::exceptions`.
+     * @warning Undefined Behavior if null or invalid under `policy::no_exceptions`.
      */
     [[nodiscard]] std::add_lvalue_reference_t<element_type>
     operator[](std::ptrdiff_t idx) const
         requires std::is_array_v<T>
     {
         if (m_policy == policy::exceptions) {
-            if (m_cb == nullptr || !m_cb->is_valid()) {
+            if (m_ptr == nullptr || m_cb == nullptr || !m_cb->is_valid()) {
                 throw invalid_resource_access(
-                    "Attempted to index an invalid or shut-down rc<T[]>");
+                    "Attempted to index a null, invalid, or shut-down rc<T[]>");
             }
             return m_ptr[idx];
         }
-        assert(m_cb != nullptr && m_cb->is_valid() &&
-               "Indexing invalid rc<T[]>");
+        assert(m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid() &&
+               "Indexing null or invalid rc<T[]>");
         return m_ptr[idx];
     }
 
@@ -692,6 +804,12 @@ public:
      * @return `locked_rc<T>` referencing the same resource.
      */
     [[nodiscard]] locked_rc<T> locked() const noexcept;
+
+    /**
+     * @brief Creates a non-owning `weak_rc<T>` observing the managed resource.
+     * @return `weak_rc<T>` observing the same resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept;
 
     /// @brief Pointer-based equality comparison with another compatible `rc<U>`.
     template <class U>
@@ -723,6 +841,30 @@ public:
     [[nodiscard]] auto operator<=>(std::nullptr_t) const noexcept {
         return std::compare_three_way{}(
             get(), static_cast<element_type*>(nullptr));
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against another `weak_rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const weak_rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against an `rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against a `locked_rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const locked_rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
     }
 
 private:
@@ -761,6 +903,9 @@ class locked_rc {
 
     template <class U>
     friend class locked_rc;
+
+    template <class U>
+    friend class weak_rc;
 
     friend struct std::hash<locked_rc<T>>;
 
@@ -884,6 +1029,13 @@ public:
     }
 
     /**
+     * @brief Returns the invalid-access policy associated with this handle.
+     */
+    [[nodiscard]] policy get_policy() const noexcept {
+        return m_policy;
+    }
+
+    /**
      * @brief Checks whether the underlying resource is currently valid.
      * @warning Subject to TOCTOU races if another thread concurrently destroys
      *          the registry; prefer `if (auto h = handle.lock())` for access.
@@ -906,6 +1058,11 @@ public:
         }
         return result;
     }
+
+    /**
+     * @brief Creates a non-owning `weak_rc<T>` observing the managed resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept;
 
     /// @brief Pointer-based equality comparison across compatible `locked_rc<U>`.
     template <class U>
@@ -952,6 +1109,470 @@ private:
 template <class T>
 [[nodiscard]] locked_rc<T> rc<T>::locked() const noexcept {
     return locked_rc<T>(*this);
+}
+
+/**
+ * @brief Non-owning observer handle for registry-managed resources.
+ *
+ * @tparam T Managed type: single object `U`, unbounded array `U[]`, bounded
+ *           array `U[N]`, or type-erased `void` / `const void`.
+ *
+ * @details
+ * Holds a control-block reference (`m_cb_refs`) without contributing to
+ * `strong_count`. Does not keep the managed object alive when all `rc<T>` and
+ * `locked_rc<T>` handles expire or when `~registry()` shuts down.
+ */
+template <class T>
+class weak_rc {
+    static_assert(!std::is_reference_v<T>,
+                  "weak_rc<T> cannot hold a reference type");
+    static_assert(!std::is_function_v<T>,
+                  "weak_rc<T> cannot hold a function type");
+
+    template <class U>
+    friend class weak_rc;
+
+    template <class U>
+    friend class rc;
+
+    template <class U>
+    friend class locked_rc;
+
+public:
+    using element_type = std::remove_extent_t<T>;
+
+    constexpr weak_rc() noexcept = default;
+    constexpr weak_rc(std::nullptr_t) noexcept {}
+
+    /**
+     * @brief Constructs a `weak_rc<T>` observing the resource managed by @p r.
+     */
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const rc<U>& r) noexcept : m_policy(r.m_policy) {
+        if (r.m_cb != nullptr && r.m_cb->is_valid()) {
+            r.m_cb->add_cb_ref();
+            m_cb = r.m_cb;
+            m_ptr = r.m_ptr;
+        }
+    }
+
+    /**
+     * @brief Constructs a `weak_rc<T>` observing the resource held by @p lr.
+     */
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const locked_rc<U>& lr) noexcept : m_policy(lr.m_policy) {
+        if (lr.m_cb != nullptr && lr.m_cb->is_valid()) {
+            lr.m_cb->add_cb_ref();
+            m_cb = lr.m_cb;
+            m_ptr = lr.m_ptr;
+        }
+    }
+
+    weak_rc(const weak_rc& other) noexcept : m_policy(other.m_policy) {
+        if (other.m_cb != nullptr) {
+            other.m_cb->add_cb_ref();
+            m_cb = other.m_cb;
+            m_ptr = other.m_ptr;
+        }
+    }
+
+    weak_rc(weak_rc&& other) noexcept
+        : m_cb(std::exchange(other.m_cb, nullptr)),
+          m_ptr(std::exchange(other.m_ptr, nullptr)),
+          m_policy(other.m_policy) {}
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const weak_rc<U>& other) noexcept : m_policy(other.m_policy) {
+        if (other.m_cb != nullptr) {
+            other.m_cb->add_cb_ref();
+            m_cb = other.m_cb;
+            m_ptr = other.m_ptr;
+        }
+    }
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(weak_rc<U>&& other) noexcept
+        : m_cb(std::exchange(other.m_cb, nullptr)),
+          m_ptr(std::exchange(other.m_ptr, nullptr)),
+          m_policy(other.m_policy) {}
+
+    constexpr ~weak_rc() noexcept {
+        reset();
+    }
+
+    weak_rc& operator=(const weak_rc& rhs) noexcept {
+        weak_rc(rhs).swap(*this);
+        return *this;
+    }
+
+    weak_rc& operator=(weak_rc&& rhs) noexcept {
+        weak_rc(std::move(rhs)).swap(*this);
+        return *this;
+    }
+
+    weak_rc& operator=(std::nullptr_t) noexcept {
+        reset();
+        return *this;
+    }
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const rc<U>& rhs) noexcept {
+        weak_rc(rhs).swap(*this);
+        return *this;
+    }
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const locked_rc<U>& rhs) noexcept {
+        weak_rc(rhs).swap(*this);
+        return *this;
+    }
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const weak_rc<U>& rhs) noexcept {
+        weak_rc(rhs).swap(*this);
+        return *this;
+    }
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(weak_rc<U>&& rhs) noexcept {
+        weak_rc(std::move(rhs)).swap(*this);
+        return *this;
+    }
+
+    /**
+     * @brief Releases this observer's control-block reference.
+     */
+    constexpr void reset() noexcept {
+        m_ptr = nullptr;
+        if (auto* cb = std::exchange(m_cb, nullptr)) {
+            cb->release_cb_ref();
+        }
+    }
+
+    void swap(weak_rc& other) noexcept {
+        std::swap(m_cb, other.m_cb);
+        std::swap(m_ptr, other.m_ptr);
+        std::swap(m_policy, other.m_policy);
+    }
+
+    /**
+     * @brief Returns the invalid-access policy propagated when locking.
+     */
+    [[nodiscard]] policy get_policy() const noexcept {
+        return m_policy;
+    }
+
+    /**
+     * @brief Returns the current number of strong handles (`rc<T>` and
+     *        `locked_rc<T>`) managing the resource, or `0` if expired/shut down.
+     */
+    [[nodiscard]] std::size_t use_count() const noexcept {
+        return m_cb != nullptr ? m_cb->strong_count() : 0;
+    }
+
+    /**
+     * @brief Returns `true` if the observed resource has expired or been
+     *        invalidated by registry shutdown.
+     */
+    [[nodiscard]] bool expired() const noexcept {
+        return m_cb == nullptr || !m_cb->is_valid();
+    }
+
+    /**
+     * @brief Atomically promotes this observer to a strong `rc<T>` if the
+     *        resource is still valid (`strong_count > 0`).
+     * @return Valid `rc<T>` if alive; otherwise an empty `rc<T>` preserving `m_policy`.
+     */
+    [[nodiscard]] rc<T> lock() const noexcept {
+        rc<T> result;
+        result.m_policy = m_policy;
+        if (m_cb != nullptr && m_cb->try_add_strong()) {
+            result.m_cb = m_cb;
+            result.m_ptr = m_ptr;
+        }
+        return result;
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against another `weak_rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const weak_rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against an `rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
+    }
+
+    /**
+     * @brief Owner-based ordering comparison against a `locked_rc<U>`.
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const locked_rc<U>& other) const noexcept {
+        return std::less<details::control_block*>{}(m_cb, other.m_cb);
+    }
+
+private:
+    details::control_block* m_cb = nullptr;
+    element_type* m_ptr = nullptr;
+    policy m_policy = policy::no_exceptions;
+};
+
+template <class T>
+[[nodiscard]] weak_rc<T> rc<T>::weak() const noexcept {
+    return weak_rc<T>(*this);
+}
+
+template <class T>
+[[nodiscard]] weak_rc<T> locked_rc<T>::weak() const noexcept {
+    return weak_rc<T>(*this);
+}
+
+/**
+ * @brief Mixin base class allowing an object managed by `rc::registry` to
+ *        obtain `rc<T>` and `weak_rc<T>` handles to itself.
+ *
+ * @tparam T Derived or base class type (CRTP), which must inherit publicly and
+ *           unambiguously from `enable_rc_from_this<T>`.
+ */
+template <class T>
+class enable_rc_from_this : private details::enable_rc_from_this_base {
+public:
+    using rc_from_this_type = T;
+
+protected:
+    constexpr enable_rc_from_this() noexcept = default;
+    constexpr enable_rc_from_this(const enable_rc_from_this&) noexcept {}
+    constexpr enable_rc_from_this(enable_rc_from_this&&) noexcept {}
+    constexpr enable_rc_from_this&
+    operator=(const enable_rc_from_this&) noexcept {
+        return *this;
+    }
+    constexpr enable_rc_from_this&
+    operator=(enable_rc_from_this&&) noexcept {
+        return *this;
+    }
+    ~enable_rc_from_this() = default;
+
+public:
+    /**
+     * @brief Returns a strong `rc<T>` sharing ownership of `*this`.
+     * @throws bad_weak_rc Unconditionally if `*this` is not managed by an
+     *                     active `rc<T>` (e.g., stack-allocated, inside `T::T()`
+     *                     before `register_block` runs, inside `T::~T()`, or
+     *                     after `~registry()` shutdown).
+     *
+     * @note `rc_from_this()` MUST NOT branch on `m_weak_this.get_policy()`.
+     *       Before `registry::register_block` binds `m_weak_this`, a default-
+     *       constructed `weak_rc<T>` defaults to `policy::no_exceptions`, which
+     *       would wrongly suppress `bad_weak_rc` inside `T::T(...)` even when
+     *       the owning `rc::registry` was configured with `policy::exceptions`.
+     *       Moreover, `bad_weak_rc` is an unconditional contract violation
+     *       exception matching `std::enable_shared_from_this` (`[util.smartptr.enab]`);
+     *       callers wanting a `noexcept` non-throwing check should call
+     *       `weak_from_this().lock()`.
+     */
+    [[nodiscard]] rc<T> rc_from_this() {
+        if (auto locked = m_weak_this.lock()) {
+            return locked;
+        }
+        throw bad_weak_rc{};
+    }
+
+    /**
+     * @brief Returns a strong `rc<const T>` sharing ownership of `*this`.
+     * @throws bad_weak_rc Unconditionally if `*this` is not managed by an
+     *                     active `rc<T>` (see non-const `rc_from_this()` note).
+     */
+    [[nodiscard]] rc<const T> rc_from_this() const {
+        if (auto locked = m_weak_this.lock()) {
+            return locked;
+        }
+        throw bad_weak_rc{};
+    }
+
+    /**
+     * @brief Returns a non-owning `weak_rc<T>` observing `*this`.
+     */
+    [[nodiscard]] weak_rc<T> weak_from_this() noexcept {
+        return m_weak_this;
+    }
+
+    /**
+     * @brief Returns a non-owning `weak_rc<const T>` observing `*this`.
+     */
+    [[nodiscard]] weak_rc<const T> weak_from_this() const noexcept {
+        return m_weak_this;
+    }
+
+private:
+    friend struct details::enable_rc_from_this_access;
+    friend class registry;
+
+    mutable weak_rc<T> m_weak_this{};
+};
+
+// ============================================================================
+// Pointer Cast Family (`rc::*_pointer_cast`)
+// ============================================================================
+
+/**
+ * @brief Performs a `static_cast` on the managed pointer of a `const rc<U>&`.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 static_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> static_pointer_cast(const rc<U>& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(r, static_cast<typename rc<T>::element_type*>(raw));
+    }
+    return rc<T>(r, nullptr);
+}
+
+/**
+ * @brief Move-enabled `static_pointer_cast` transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 static_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> static_pointer_cast(rc<U>&& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(std::move(r),
+                     static_cast<typename rc<T>::element_type*>(raw));
+    }
+    rc<T> empty(r, nullptr);
+    r.reset();
+    return empty;
+}
+
+/**
+ * @brief Performs a polymorphic `dynamic_cast` on a single-object `rc<U>` handle.
+ */
+template <class T, class U>
+    requires (!std::is_array_v<T>) && (!std::is_array_v<U>) &&
+             (!std::is_void_v<T>) && (!std::is_void_v<U>) &&
+             (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+             std::is_polymorphic_v<U> &&
+             requires(typename rc<U>::element_type* p) {
+                 dynamic_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> dynamic_pointer_cast(const rc<U>& r) noexcept {
+    if (auto* raw = r.get()) {
+        if (auto* casted = dynamic_cast<typename rc<T>::element_type*>(raw)) {
+            return rc<T>(r, casted);
+        }
+    }
+    return rc<T>(r, nullptr);
+}
+
+/**
+ * @brief Move-enabled polymorphic `dynamic_cast` on a single-object `rc<U>` handle.
+ *        Leaves @p r untouched if @p r is valid and `dynamic_cast` fails.
+ */
+template <class T, class U>
+    requires (!std::is_array_v<T>) && (!std::is_array_v<U>) &&
+             (!std::is_void_v<T>) && (!std::is_void_v<U>) &&
+             (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+             std::is_polymorphic_v<U> &&
+             requires(typename rc<U>::element_type* p) {
+                 dynamic_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> dynamic_pointer_cast(rc<U>&& r) noexcept {
+    if (auto* raw = r.get()) {
+        if (auto* casted = dynamic_cast<typename rc<T>::element_type*>(raw)) {
+            return rc<T>(std::move(r), casted);
+        }
+        return rc<T>(r, nullptr);
+    }
+    rc<T> empty(r, nullptr);
+    r.reset();
+    return empty;
+}
+
+/**
+ * @brief Performs a `const_cast` on the managed pointer of a `const rc<U>&`.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 const_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> const_pointer_cast(const rc<U>& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(r, const_cast<typename rc<T>::element_type*>(raw));
+    }
+    return rc<T>(r, nullptr);
+}
+
+/**
+ * @brief Move-enabled `const_pointer_cast` transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 const_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> const_pointer_cast(rc<U>&& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(std::move(r),
+                     const_cast<typename rc<T>::element_type*>(raw));
+    }
+    rc<T> empty(r, nullptr);
+    r.reset();
+    return empty;
+}
+
+/**
+ * @brief Performs a `reinterpret_cast` on the managed pointer of a `const rc<U>&`.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 reinterpret_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> reinterpret_pointer_cast(const rc<U>& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(r, reinterpret_cast<typename rc<T>::element_type*>(raw));
+    }
+    return rc<T>(r, nullptr);
+}
+
+/**
+ * @brief Move-enabled `reinterpret_pointer_cast` transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 reinterpret_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> reinterpret_pointer_cast(rc<U>&& r) noexcept {
+    if (auto* raw = r.get()) {
+        return rc<T>(std::move(r),
+                     reinterpret_cast<typename rc<T>::element_type*>(raw));
+    }
+    rc<T> empty(r, nullptr);
+    r.reset();
+    return empty;
 }
 
 /**
@@ -1013,6 +1634,13 @@ public:
      */
     [[nodiscard]] const locked_rc<T>& underlying() const noexcept {
         return m_handle;
+    }
+
+    /**
+     * @brief Returns a non-owning `weak_rc<T>` observing the underlying resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept {
+        return m_handle.weak();
     }
 
 private:
@@ -1302,43 +1930,51 @@ private:
     }
 
     /**
-     * @brief Registers @p cb with the registry and wraps it in an `rc<T>`.
+     * @brief Registers @p cb with the registry, wraps it in an `rc<T>`, and
+     *        binds `enable_rc_from_this` if @p T derives from it.
      */
     template <class T>
     [[nodiscard]] rc<T> register_block(details::control_block* cb,
                                        std::remove_extent_t<T>* ptr) {
         details::control_block* registered = insert_or_destroy(cb);
-        return rc<T>(registered, registered != nullptr ? ptr : nullptr,
+        rc<T> handle(registered, registered != nullptr ? ptr : nullptr,
                      m_policy);
+        if constexpr (!std::is_array_v<T> && !std::is_void_v<T> &&
+                      std::is_base_of_v<details::enable_rc_from_this_base,
+                                        std::remove_cv_t<T>>) {
+            if (handle) {
+                details::enable_rc_from_this_access::bind(
+                    handle, const_cast<std::remove_cv_t<T>*>(ptr));
+            }
+        }
+        return handle;
     }
 
     /**
-     * @brief Performs O(1) swap-and-pop removal of @p cb from `m_blocks` and
-     *        releases the registry's `m_cb_ref`, or notifies `~registry()` if
-     *        the block was detached during shutdown.
+     * @brief Unregisters @p cb on normal `1 -> 0` expiration or notifies
+     *        `~registry()` if shutdown already detached @p cb.
      */
     void unregister(details::control_block* cb) noexcept {
-        bool erased = false;
+        bool release_reg_ref = false;
         {
             std::lock_guard lock(m_mutex);
             if (!m_shutting_down &&
                 cb->m_registry_index != details::control_block::invalid_index) {
                 const std::size_t idx = cb->m_registry_index;
-                auto* back_cb = m_blocks.back();
-                m_blocks[idx] = back_cb;
-                back_cb->m_registry_index = idx;
+                details::control_block* back = m_blocks.back();
+                m_blocks[idx] = back;
+                back->m_registry_index = idx;
                 m_blocks.pop_back();
                 cb->m_registry_index = details::control_block::invalid_index;
-                erased = true;
+                release_reg_ref = true;
             } else if (cb->m_detached_by_shutdown) {
                 cb->m_detached_by_shutdown = false;
-                --m_pending_unregisters;
-                if (m_pending_unregisters == 0) {
+                if (--m_pending_unregisters == 0) {
                     m_unregister_cv.notify_one();
                 }
             }
         }
-        if (erased) {
+        if (release_reg_ref) {
             cb->release_cb_ref();
         }
     }
@@ -1351,14 +1987,12 @@ private:
     bool m_shutting_down = false;
 };
 
-namespace details {
-
-inline void control_block::release_strong() noexcept {
+inline void details::control_block::release_strong() noexcept {
     uint64_t cur = m_state.load(std::memory_order_relaxed);
     while (true) {
         const uint64_t count = (cur >> strong_shift);
         if (count == 0) {
-            // Already invalidated by ~registry(); never underflow.
+            // Already invalidated by ~registry(); just release handle's cb_ref.
             release_cb_ref();
             return;
         }
@@ -1366,51 +2000,40 @@ inline void control_block::release_strong() noexcept {
                 cur, cur - strong_one,
                 std::memory_order_acq_rel,
                 std::memory_order_relaxed)) {
-            if (count > 1) {
-                release_cb_ref();
-                return;
+            if (count == 1) {
+                // Transitioned 1 -> 0: retain our m_cb_ref until after
+                // unregister() and destroy_resource() finish so the control
+                // block cannot be deallocated mid-teardown.
+                m_registry->unregister(this);
+                destroy_resource();
             }
-            // This thread transitioned strong_count 1 -> 0.
-            // Unregister from m_registry (notifying ~registry() under m_mutex if
-            // shutdown already detached this block), destroy the resource, and
-            // drop our own m_cb_ref.
-            m_registry->unregister(this);
-            destroy_resource();
             release_cb_ref();
             return;
         }
     }
 }
 
-} // namespace details
-
 } // namespace rc
 
-namespace std {
-
 /**
- * @brief `std::hash` specialization hashing `rc::rc<T>::get()`.
- * @tparam T Managed type of `rc::rc<T>`.
+ * @brief `std::hash` specialization for `rc::rc<T>` hashing `handle.get()`.
  */
 template <class T>
-struct hash<rc::rc<T>> {
-    [[nodiscard]] size_t operator()(const rc::rc<T>& handle) const noexcept {
-        return hash<typename rc::rc<T>::element_type*>{}(handle.get());
+struct std::hash<rc::rc<T>> {
+    [[nodiscard]] std::size_t operator()(const rc::rc<T>& handle) const noexcept {
+        using ptr_type = typename rc::rc<T>::element_type*;
+        return std::hash<ptr_type>{}(handle.get());
     }
 };
 
 /**
- * @brief `std::hash` specialization hashing the underlying valid pointer of
- *        `rc::locked_rc<T>`.
- * @tparam T Managed type of `rc::locked_rc<T>`.
+ * @brief `std::hash` specialization for `rc::locked_rc<T>` hashing `handle.valid_ptr()`.
  */
 template <class T>
-struct hash<rc::locked_rc<T>> {
-    [[nodiscard]] size_t
+struct std::hash<rc::locked_rc<T>> {
+    [[nodiscard]] std::size_t
     operator()(const rc::locked_rc<T>& handle) const noexcept {
-        return hash<typename rc::locked_rc<T>::element_type*>{}(
-            handle.valid_ptr());
+        using ptr_type = typename rc::locked_rc<T>::element_type*;
+        return std::hash<ptr_type>{}(handle.valid_ptr());
     }
 };
-
-} // namespace std
