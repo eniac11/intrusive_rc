@@ -1,22 +1,24 @@
 ---
-title: "Intrusive Reference-Counted Handles (`rc::rc<T>` and `rc::locked_rc<T>`)"
+title: "Intrusive Reference-Counted Handles (`rc::rc<T>`, `rc::locked_rc<T>`, & `rc::weak_rc<T>`)"
 numbersections: true
 ...
 
 # Overview {#sec-overview}
 
-The library provides generic intrusive reference-counted handles, `rc::rc<T>`
-and `rc::locked_rc<T>`, for managing the lifetime of resources owned by a
-registry (`rc::registry`).
+The library provides generic intrusive reference-counted handles—`rc::rc<T>`,
+`rc::locked_rc<T>`, and `rc::weak_rc<T>`—along with `rc::enable_rc_from_this<T>`
+and standard pointer-cast utilities (`rc::*_pointer_cast`), for managing the
+lifetime of resources owned by a central registry (`rc::registry`).
 
-The API mirrors standard C++ smart pointers for handle ergonomics, while
-allowing a central registry to coordinate resource lifetime and deterministic,
-non-blocking shutdown. Unlike `std::weak_ptr<T>` (which is non-owning),
-`rc::locked_rc<T>` **contributes to the resource's strong lifetime
-(`strong_count`)** during normal operation and differs from `rc::rc<T>` by
-requiring `.lock()` before access. The reference-counting infrastructure is
-external to the managed type: a resource does not need to inherit from a special
-base class or embed reference-counting members.
+The API mirrors standard C++ smart pointers (`std::shared_ptr` and
+`std::weak_ptr`) for handle ergonomics, while allowing a central registry to
+coordinate resource lifetime and deterministic, non-blocking shutdown. Unlike
+`rc::weak_rc<T>` (which is a true non-owning observer), `rc::locked_rc<T>`
+**contributes to the resource's strong lifetime (`strong_count`)** during
+normal operation and differs from `rc::rc<T>` by requiring `.lock()` before
+access. The reference-counting infrastructure is external to the managed type:
+a resource does not need to inherit from a special base class or embed
+reference-counting members (unless opting into `rc::enable_rc_from_this<T>`).
 
 The design prioritizes **ergonomic everyday usage**, **strictly non-blocking
 shutdown**, **deterministic immediate teardown**, and **compile-time C++20/23
@@ -24,21 +26,34 @@ concept enforcement**:
 
 * `rc::rc<T>` — the primary ergonomic, dereferenceable handle (`operator->`,
   `operator*`, or `operator[]` for array specializations; `get()` for
-  type-erased `rc<void>` / `rc<const void>`). It contributes to the resource's
-  reference count (`strong_count`) during normal operation, **never blocks
-  registry shutdown**, and becomes invalidated (with `strong_count` zeroed and
-  `T` destroyed immediately) when the registry shuts down.
+  type-erased `rc<void>` / `rc<const void>` and aliasing handles). It
+  contributes to the resource's reference count (`strong_count`) during normal
+  operation, **never blocks registry shutdown**, and becomes invalidated (with
+  `strong_count` zeroed and `T` destroyed immediately) when the registry shuts
+  down.
 
 * `rc::locked_rc<T>` — an opt-in **pre-access validity gate** extending `rc<T>`.
   Like `rc<T>`, it holds a strong reference (`strong_count`) and keeps `T`
-  alive until all handles are released or the registry shuts down, **never
-  blocking registry shutdown**. Instead of direct `operator->`/`operator[]`, it
-  requires `.lock()` to atomically test validity and obtain a temporary `rc<T>`
-  before access—eliminating unguarded access when a handle may already have
-  been invalidated by shutdown. For subsystems that also require cross-thread
-  synchronization against concurrent shutdown, an orthogonal locking wrapper
-  (`rc::synchronized_rc<T>`) composes cleanly around `locked_rc<T>` (see
-  [Section 9](#sec-synchronized-rc)).
+  alive until all strong handles are released or the registry shuts down,
+  **never blocking registry shutdown**. Instead of direct `operator->`/`operator[]`,
+  it requires `.lock()` to atomically test validity and obtain a temporary
+  `rc<T>` before access—eliminating unguarded access when a handle may already
+  have been invalidated by shutdown. For subsystems that also require
+  cross-thread synchronization against concurrent shutdown, an orthogonal
+  locking wrapper (`rc::synchronized_rc<T>`) composes cleanly around
+  `locked_rc<T>` (see [Section 9](#sec-synchronized-rc)).
+
+* `rc::weak_rc<T>` — a **true non-owning observer** mirroring `std::weak_ptr<T>`.
+  It increments only the control-block metadata reference count (`m_cb_refs`)
+  without contributing to `strong_count`, never keeping `T` alive when all
+  `rc<T>` and `locked_rc<T>` handles expire or when `~registry()` runs, and
+  promotes to a strong `rc<T>` via `.lock()` if still valid (see
+  [Section 5.3](#sec-weak-rc-spec)).
+
+* `rc::enable_rc_from_this<T>` — a CRTP mixin base class mirroring
+  `std::enable_shared_from_this<T>` that allows a registry-managed object to
+  obtain `rc<T>` / `weak_rc<T>` handles to itself (see
+  [Section 5.5](#sec-enable-rc-from-this)).
 
 * `rc::registry` — manages resource construction/adoption, registration,
   lifetime coordination, and immediate, non-blocking shutdown teardown.
@@ -64,6 +79,18 @@ registry's lifetime.
   and act as a **pre-access validity gate** via `.lock()` (see
   [Section 5.2](#sec-locked-rc-spec)).
 
+* Non-owning `rc::weak_rc<T>` observers (obtainable from `rc<T>`,
+  `locked_rc<T>`, `synchronized_rc<T>`, or `.weak()`) for breaking reference
+  cycles and observing resource expiration without extending `T`'s lifetime
+  (see [Section 5.3](#sec-weak-rc-spec)).
+
+* Standard smart-pointer aliasing constructors (`rc(const rc<U>&, element_type*)`
+  and `rc(rc<U>&&, element_type*)`), pointer-cast utilities
+  (`rc::static_pointer_cast`, `rc::dynamic_pointer_cast`,
+  `rc::const_pointer_cast`, `rc::reinterpret_pointer_cast`; see
+  [Section 5.4](#sec-pointer-casts)), and `rc::enable_rc_from_this<T>` (see
+  [Section 5.5](#sec-enable-rc-from-this)).
+
 * Orthogonal, opt-in `rc::synchronized_rc<T>` composition (or subsystem
   shutdown barrier) for worker threads that must serialize resource access
   against registry/subsystem teardown without complicating core `rc<T>` or
@@ -83,26 +110,25 @@ registry's lifetime.
   [Section 3](#sec-public-declarations)) configured on `rc::registry` at
   construction:
 
-  * `rc::policy::no_exceptions` (default): dereferencing an invalidated handle
-    is Undefined Behavior (zero runtime overhead in release builds; debug builds
-    assert).
+  * `rc::policy::no_exceptions` (default): dereferencing a null or invalidated
+    handle is Undefined Behavior (zero runtime overhead in release builds; debug
+    builds assert).
 
-  * `rc::policy::exceptions`: dereferencing an invalidated handle throws  
+  * `rc::policy::exceptions`: dereferencing a null or invalidated handle throws
     `rc::invalid_resource_access`.
 
 * Strictly non-blocking registry shutdown (`~registry()`, see
-  [Section 8.3](#sec-shutdown)): shutdown **never** waits on active `rc<T>` or
-  `locked_rc<T>` handles and **immediately destroys** all remaining managed
-  resources before `~registry()` returns, guaranteeing zero zombie
-  hardware/subsystem resources and zero single-threaded deadlock risk.
+  [Section 8.3](#sec-shutdown)): shutdown **never** waits on active `rc<T>`,
+  `locked_rc<T>`, or `weak_rc<T>` handles and **immediately destroys** all
+  remaining managed resources before `~registry()` returns, guaranteeing zero
+  zombie hardware/subsystem resources and zero single-threaded deadlock risk.
 
 ## Non-Functional & Concurrency Requirements {#sec-non-functional-requirements}
 
 * **Zero Allocation Overhead for `make_rc`:** `registry::make_rc<T>(args...)`
   and `registry::make_rc<T[]>(count)` allocate the control block and `T` (or
   `T[count]`) in a **single** contiguous memory allocation
-  (`in_place_control_block<T>` /  
-  `array_in_place_control_block<Element>`, see
+  (`in_place_control_block<T>` / `array_in_place_control_block<Element>`, see
   [Section 6.3](#sec-array-allocation) and [Section 10](#sec-factory-lifecycle)).
 
 * **Separate Adoption Path (`adopt_rc`):** Adopting an existing raw pointer `T*`
@@ -116,8 +142,8 @@ registry's lifetime.
   traversal during `~registry()`.
 
 * **Lock-Free Hot Path:** Copying, moving, destroying handles, calling
-  `locked_rc<T>::lock()`, and dereferencing `rc<T>` perform **zero mutex
-  acquisitions** (see [Section 8](#sec-control-block)).
+  `locked_rc<T>::lock()` / `weak_rc<T>::lock()`, and dereferencing `rc<T>`
+  perform **zero mutex acquisitions** (see [Section 8](#sec-control-block)).
 
 * **Valgrind & Sanitizer Cleanliness:** Shutdown synchronization uses
   standard `std::condition_variable` (`m_unregister_cv`) under `m_mutex`
@@ -130,24 +156,25 @@ registry's lifetime.
 
 ## Explicit Non-Goals {#sec-explicit-non-goals}
 
-* Handles do **not** keep `rc::registry` alive.
+* Handles (`rc<T>`, `locked_rc<T>`, `weak_rc<T>`) do **not** keep
+  `rc::registry` alive.
 
 * Registry shutdown does **not** block waiting for in-flight handle accesses to
   finish, nor does it defer `T::~T()` past `~registry()` (preventing zombie
   objects whose underlying subsystem has already been torn down; see
   [Section 8.3](#sec-shutdown)).
 
-* `rc::locked_rc<T>` is **not** a non-owning observer like `std::weak_ptr<T>`,
+* `rc::locked_rc<T>` is **not** a non-owning observer like `rc::weak_rc<T>`,
   and by itself does **not** hold a cross-thread mutex across `~registry()`;
   cross-thread shutdown serialization is provided orthogonally (see
   [Section 9](#sec-synchronized-rc)).
 
 * `adopt_rc<T[N]>(ptr)` is intentionally omitted because raw `new T[N]` decays
   to `T*` without compile-time extent verification (see
-  [Section 5.4](#sec-registry-spec)).
+  [Section 5.7](#sec-registry-spec)).
 
-* `rc<T>` and `locked_rc<T>` do not support reference (`T&`) or function
-  (`void()`) types.
+* `rc<T>`, `locked_rc<T>`, and `weak_rc<T>` do not support reference (`T&`) or
+  function (`void()`) types.
 
 # Public Namespace & Declarations {#sec-public-declarations}
 
@@ -155,7 +182,7 @@ registry's lifetime.
 namespace rc {
 
 /**
- * @brief Configures behavior when dereferencing an invalidated handle.
+ * @brief Configures behavior when dereferencing a null or invalidated handle.
  */
 enum struct policy : uint8_t {
     no_exceptions = 0, ///< Dereferencing invalid handle is UB (debug assert).
@@ -164,7 +191,7 @@ enum struct policy : uint8_t {
 };
 
 /**
- * @brief Thrown when dereferencing an invalidated rc<T> under
+ * @brief Thrown when dereferencing a null or invalidated rc<T> under
  *        rc::policy::exceptions.
  */
 class invalid_resource_access : public std::logic_error {
@@ -181,11 +208,27 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/**
+ * @brief Thrown when rc_from_this() is called on an object not currently
+ *        owned by a valid control_block (e.g., stack-allocated, inside
+ *        constructor/destructor, or after registry shutdown).
+ */
+class bad_weak_rc : public std::runtime_error {
+public:
+    bad_weak_rc();
+};
+
 template <class T>
 class rc;
 
 template <class T>
 class locked_rc;
+
+template <class T>
+class weak_rc;
+
+template <class T>
+class enable_rc_from_this;
 
 template <class T, class Mutex = std::shared_mutex>
 class synchronized_rc;
@@ -199,16 +242,16 @@ class registry;
 
 ## Component Roles & Relationships {#sec-component-roles}
 
-The architecture is organized around four cooperating components with strict
+The architecture is organized around five cooperating components with strict
 unidirectional ownership:
 
 * **`rc::registry` (Central Coordinator):** Holds the configured
   `policy m_policy`, a leaf `std::mutex m_mutex` protecting
   `bool m_shutting_down` and `std::size_t m_pending_unregisters`, a
   `std::condition_variable m_unregister_cv` for bounding in-flight Case B
-  unregistrations at shutdown, and a contiguous  
+  unregistrations at shutdown, and a contiguous
   `std::vector<details::control_block*> m_blocks` tracking every active
-  control block (see [Section 5.4](#sec-registry-spec)). While a block remains
+  control block (see [Section 5.7](#sec-registry-spec)). While a block remains
   registered in `m_blocks`, the registry holds one control-block reference
   (`m_cb_refs`) on it and records its slot in `cb->m_registry_index`.
 
@@ -237,6 +280,11 @@ unidirectional ownership:
   `strong_count > 0` and obtain a temporary `rc<T>` before access (see
   [Section 5.2](#sec-locked-rc-spec)).
 
+* **`rc::weak_rc<T>` (Non-Owning Observer):** Stores `(m_cb, m_ptr, m_policy)`
+  and increments **only `m_cb_refs`** (never `strong_count`), observing the
+  resource without keeping `T` alive and promoting to a temporary `rc<T>` via
+  `.lock()` when `strong_count > 0` (see [Section 5.3](#sec-weak-rc-spec)).
+
 ## Two Independent Reference Counts {#sec-reference-counts}
 
 Each `control_block` separates **resource lifetime** from **control-block
@@ -245,7 +293,7 @@ memory lifetime**:
 1. **`strong_count` (63 bits in `m_state`):**
 
    * Counts all active `rc<T>` and `locked_rc<T>` instances referencing the
-     resource.
+     resource (`weak_rc<T>` does **not** increment `strong_count`).
 
    * When `strong_count > 0`, the resource is valid and alive.
 
@@ -256,15 +304,16 @@ memory lifetime**:
 
    * **Immediate Registry Shutdown:** `~registry()` atomically zeroes
      `strong_count` (`N -> 0`) on every remaining control block, immediately
-     invalidating all existing `rc<T>` and `locked_rc<T>` handles without
-     waiting, and immediately calls `destroy_resource()` so every `T` is
-     destroyed before `~registry()` returns (see [Section 8.3](#sec-shutdown)).
+     invalidating all existing `rc<T>`, `locked_rc<T>`, and `weak_rc<T>`
+     handles without waiting, and immediately calls `destroy_resource()` so
+     every `T` is destroyed before `~registry()` returns (see
+     [Section 8.3](#sec-shutdown)).
 
 2. **`m_cb_refs` (`std::atomic<uint32_t>`):**
 
    * Counts pointers to the `control_block` itself (1 held by
-     `registry::m_blocks` while registered, plus 1 for each live `rc<T>` and
-     `locked_rc<T>` handle).
+     `registry::m_blocks` while registered, plus 1 for each live `rc<T>`,
+     `locked_rc<T>`, and `weak_rc<T>` handle).
 
    * Ensures `control_block` memory is never freed while any handle or
      `~registry()` is clearing `m_state`, executing `unregister(cb)`, or
@@ -273,8 +322,8 @@ memory lifetime**:
 
 ## `const`-Correctness Semantics {#sec-const-correctness}
 
-`rc<T>` and `locked_rc<T>` follow standard C++ smart pointer `const` rules,
-distinguishing **handle `const`** from **pointee `const`**:
+`rc<T>`, `locked_rc<T>`, and `weak_rc<T>` follow standard C++ smart pointer
+`const` rules, distinguishing **handle `const`** from **pointee `const`**:
 
 * **Shallow Handle `const` (`const rc<T>` / `const locked_rc<T>`):** A
   `const`-qualified handle cannot be reassigned or reset (`handle = other`
@@ -294,21 +343,23 @@ distinguishing **handle `const`** from **pointee `const`**:
   $\rightarrow$ `rc<const texture>`, `rc<int[]>` $\rightarrow$
   `rc<const int[]>`, `rc<int>` $\rightarrow$ `rc<const void>`) and rejects
   stripping `const` (`rc<const texture>` $\rightarrow$ `rc<texture>`,
-  `rc<const int[]>` $\rightarrow$ `rc<void>`).
+  `rc<const int[]>` $\rightarrow$ `rc<void>`). Explicit `const` addition or
+  removal is available via `rc::const_pointer_cast<T>` (see
+  [Section 5.4](#sec-pointer-casts)).
 
-## Summary of `rc<T>` vs. `locked_rc<T>` {#sec-handle-comparison}
+## Summary of `rc<T>`, `locked_rc<T>`, & `weak_rc<T>` {#sec-handle-comparison}
 
-| Property | `rc::rc<T>` | `rc::locked_rc<T>` | 
-| ----- | ----- | ----- | 
-| Contributes to `strong_count` | Yes | Yes | 
-| Keeps `T` alive while registry is active | Yes | Yes | 
-| Blocks `~registry()` shutdown | **No** | **No** | 
-| Invalidated & destroyed immediately on `~registry()` | Yes (`strong_count` zeroed) | Yes (`strong_count` zeroed) | 
-| Element access syntax | Direct `->`, `*`, `[]` (or `get()`) | Requires `.lock()` $\rightarrow$ `rc<T>` | 
-| Concurrency guarantee | Single-thread / externally synchronized | Lock-free pre-access validity gate (pair with [`synchronized_rc<T>`](#sec-synchronized-rc) for concurrent shutdown) | 
-| Implicit conversion | `rc<U>` $\rightarrow$ `rc<T>` (`compatible_pointer`) | `rc<U>` $\rightarrow$ `locked_rc<T>` & `locked_rc<U>` $\rightarrow$ `locked_rc<T>` | 
+| Property | `rc::rc<T>` | `rc::locked_rc<T>` | `rc::weak_rc<T>` |
+| ----- | ----- | ----- | ----- |
+| Contributes to `strong_count` | Yes | Yes | **No** (increments `m_cb_refs` only) |
+| Keeps `T` alive while registry is active | Yes | Yes | **No** |
+| Blocks `~registry()` shutdown | **No** | **No** | **No** |
+| Invalidated immediately on `~registry()` | Yes (`strong_count` zeroed) | Yes (`strong_count` zeroed) | Yes (`expired() == true`) |
+| Element access syntax | Direct `->`, `*`, `[]` (or `get()`) | Requires `.lock()` $\rightarrow$ `rc<T>` | Requires `.lock()` $\rightarrow$ `rc<T>` |
+| Concurrency guarantee | Single-thread / externally synchronized | Lock-free pre-access validity gate (pair with [`synchronized_rc<T>`](#sec-synchronized-rc) for concurrent shutdown) | Lock-free non-owning promotion via `.lock()` |
+| Implicit conversion | `rc<U>` $\rightarrow$ `rc<T>` (`compatible_pointer`) | `rc<U>` $\rightarrow$ `locked_rc<T>` & `locked_rc<U>` $\rightarrow$ `locked_rc<T>` | `rc<U>`, `locked_rc<U>`, `weak_rc<U>` $\rightarrow$ `weak_rc<T>` |
 
-# Primary Handle Types (`rc::rc<T>` and `rc::locked_rc<T>`) {#sec-handle-types}
+# Primary Handle Types, Pointer Casts, & Self-Handle Mixin {#sec-handle-types}
 
 ## `rc::rc<T>` Specification {#sec-rc-spec}
 
@@ -332,6 +383,17 @@ class rc {
     static_assert(!std::is_function_v<T>,
                   "rc<T> cannot hold a function type");
 
+    template <class U>
+    friend class rc;
+
+    template <class U>
+    friend class locked_rc;
+
+    template <class U>
+    friend class weak_rc;
+
+    friend class registry;
+
 public:
     using element_type = std::remove_extent_t<T>;
 
@@ -343,7 +405,21 @@ public:
     /**
      * @brief Constructs an empty handle from nullptr.
      */
-    constexpr rc(std::nullptr_t) noexcept {}
+    constexpr rc(std::nullptr_t) noexcept;
+
+    /**
+     * @brief Aliasing copy constructor: shares ownership with @p r while
+     *        storing @p ptr as the managed element pointer.
+     */
+    template <class U>
+    rc(const rc<U>& r, element_type* ptr) noexcept;
+
+    /**
+     * @brief Aliasing move constructor: transfers ownership from @p r with zero
+     *        atomic reference-count traffic while storing @p ptr.
+     */
+    template <class U>
+    rc(rc<U>&& r, element_type* ptr) noexcept;
 
     /**
      * @brief Copy-constructs a handle, incrementing strong_count if valid.
@@ -399,13 +475,20 @@ public:
     void swap(rc& other) noexcept;
 
     /**
-     * @brief Checks whether this handle currently refers to a valid resource.
-     * @return True if non-empty and strong_count > 0.
+     * @brief Returns the invalid-access policy associated with this handle.
+     */
+    [[nodiscard]] policy get_policy() const noexcept;
+
+    /**
+     * @brief Checks whether this handle refers to a currently valid, non-null
+     *        resource.
+     * @return True if m_ptr != nullptr and strong_count > 0.
      */
     [[nodiscard]] explicit operator bool() const noexcept;
 
     /**
-     * @brief Returns the raw element pointer, or nullptr if invalid/empty.
+     * @brief Returns the raw element pointer, or nullptr if empty,
+     *        null-aliased, or invalidated by registry shutdown.
      * @note Preserves cv-qualification of element_type even when *this is
      *       const.
      */
@@ -413,16 +496,20 @@ public:
 
     /**
      * @brief Member access for single-object handles.
-     * @throws invalid_resource_access If invalid under policy::exceptions.
-     * @warning Undefined Behavior if invalid under policy::no_exceptions.
+     * @throws invalid_resource_access If null or invalid under
+     *         policy::exceptions.
+     * @warning Undefined Behavior if null or invalid under
+     *          policy::no_exceptions.
      */
     [[nodiscard]] element_type* operator->() const
         requires(!std::is_array_v<T> && !std::is_void_v<T>);
 
     /**
      * @brief Dereference access for single-object handles.
-     * @throws invalid_resource_access If invalid under policy::exceptions.
-     * @warning Undefined Behavior if invalid under policy::no_exceptions.
+     * @throws invalid_resource_access If null or invalid under
+     *         policy::exceptions.
+     * @warning Undefined Behavior if null or invalid under
+     *          policy::no_exceptions.
      */
     [[nodiscard]] std::add_lvalue_reference_t<element_type> operator*() const
         requires(!std::is_array_v<T> && !std::is_void_v<T>);
@@ -430,8 +517,10 @@ public:
     /**
      * @brief Subscript element access for array handles (T[] and T[N]).
      * @param idx Zero-based element index.
-     * @throws invalid_resource_access If invalid under policy::exceptions.
-     * @warning Undefined Behavior if invalid under policy::no_exceptions.
+     * @throws invalid_resource_access If null or invalid under
+     *         policy::exceptions.
+     * @warning Undefined Behavior if null or invalid under
+     *          policy::no_exceptions.
      */
     [[nodiscard]] std::add_lvalue_reference_t<element_type>
     operator[](std::ptrdiff_t idx) const
@@ -441,6 +530,11 @@ public:
      * @brief Derives a .lock()-guarded locked_rc<T> sharing strong ownership.
      */
     [[nodiscard]] locked_rc<T> locked() const noexcept;
+
+    /**
+     * @brief Derives a non-owning weak_rc<T> observing the managed resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept;
 
     /**
      * @brief Pointer-based equality comparison across compatible handles.
@@ -460,16 +554,19 @@ public:
             element_type*, typename rc<U>::element_type*>
     [[nodiscard]] auto operator<=>(const rc<U>& rhs) const noexcept;
 
-    [[nodiscard]] bool operator==(std::nullptr_t) const noexcept {
-        return get() == nullptr;
-    }
+    /**
+     * @brief Compares whether get() == nullptr.
+     */
+    [[nodiscard]] bool operator==(std::nullptr_t) const noexcept;
 
-    [[nodiscard]] auto operator<=>(std::nullptr_t) const noexcept {
-        return std::compare_three_way{}(
-            get(), static_cast<element_type*>(nullptr));
-    }
+    /**
+     * @brief Three-way comparison against nullptr.
+     */
+    [[nodiscard]] auto operator<=>(std::nullptr_t) const noexcept;
 
 private:
+    rc(details::control_block* cb, element_type* ptr, policy p) noexcept;
+
     details::control_block* m_cb = nullptr;
     element_type* m_ptr = nullptr;
     policy m_policy = policy::no_exceptions;
@@ -482,30 +579,37 @@ private:
 
 * **`operator bool()` & `get()`:**
 
-  * Returns `true` (and `m_ptr`) if `m_cb != nullptr` and `m_cb->is_valid()`
+  * `get()` returns `m_ptr` if `m_cb != nullptr && m_cb->is_valid()`
     (`strong_count > 0` with acquire ordering; see
-    [Section 8.1](#sec-control-block-base)).
+    [Section 8.1](#sec-control-block-base)), and `nullptr` otherwise.
 
-  * Returns `false` (and `nullptr`) if the handle is empty or was invalidated
-    by registry shutdown.
+  * `operator bool()` evaluates `m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid()`,
+    matching `get() != nullptr` even for null-aliased handles
+    (`rc<T>(valid_handle, nullptr)`).
 
-* **Copying / Converting `rc<U>`** $\rightarrow$ **`rc<T>`:**
+* **Copying / Converting / Aliasing `rc<U>`** $\rightarrow$ **`rc<T>`:**
 
   * Atomically increments `strong_count` only if `strong_count > 0` (`CAS` loop
     on `m_state`) and increments `m_cb_refs`.
 
   * If `strong_count == 0` (already invalidated by shutdown), the destination
     handle is initialized empty (`m_cb = nullptr`, `m_ptr = nullptr`,
-    `m_policy = other.m_policy`).
+    `m_policy = other.m_policy`). In the aliasing move constructor
+    `rc(rc<U>&& r, element_type* ptr)`, if `r` was already invalidated by
+    shutdown (`!m_cb->is_valid()`), `r`'s lingering `m_cb_ref` is released
+    immediately so the destination starts cleanly empty.
 
 * **`operator->()`, `operator*()`, and `operator[]()`:**
 
-  * Under `policy::no_exceptions`: asserts `m_cb != nullptr && m_cb->is_valid()`
-    in debug builds and directly returns `m_ptr` / `*m_ptr` / `m_ptr[idx]` in
-    release builds (zero atomic loads).
+  * Under `policy::no_exceptions`: asserts
+    `m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid()` in debug builds
+    and directly returns `m_ptr` / `*m_ptr` / `m_ptr[idx]` in release builds
+    (zero atomic loads).
 
-  * Under `policy::exceptions`: checks `m_cb != nullptr && m_cb->is_valid()`;
-    throws `rc::invalid_resource_access` if false.
+  * Under `policy::exceptions`: checks
+    `m_ptr != nullptr && m_cb != nullptr && m_cb->is_valid()`; throws
+    `rc::invalid_resource_access` if false (preventing null dereferences on
+    both shut-down handles and null-aliased handles).
 
 ## `rc::locked_rc<T>` Specification {#sec-locked-rc-spec}
 
@@ -538,7 +642,7 @@ public:
     using element_type = std::remove_extent_t<T>;
 
     constexpr locked_rc() noexcept = default;
-    constexpr locked_rc(std::nullptr_t) noexcept {}
+    constexpr locked_rc(std::nullptr_t) noexcept;
 
     /**
      * @brief Implicitly converts an rc<U> into a guarded locked_rc<T>.
@@ -588,6 +692,11 @@ public:
     void swap(locked_rc& other) noexcept;
 
     /**
+     * @brief Returns the invalid-access policy associated with this handle.
+     */
+    [[nodiscard]] policy get_policy() const noexcept;
+
+    /**
      * @brief Checks whether the underlying resource is currently valid.
      * @warning Subject to TOCTOU races if another thread concurrently shuts
      *          down the registry; prefer `if (auto h = handle.lock())`.
@@ -600,6 +709,11 @@ public:
      *         preserving m_policy.
      */
     [[nodiscard]] rc<T> lock() const noexcept;
+
+    /**
+     * @brief Derives a non-owning weak_rc<T> observing the managed resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept;
 
     /**
      * @brief Pointer-based equality comparison across compatible handles.
@@ -619,7 +733,14 @@ public:
             element_type*, typename locked_rc<U>::element_type*>
     [[nodiscard]] auto operator<=>(const locked_rc<U>& rhs) const noexcept;
 
+    /**
+     * @brief Compares whether the underlying resource is empty or invalidated.
+     */
     [[nodiscard]] bool operator==(std::nullptr_t) const noexcept;
+
+    /**
+     * @brief Three-way comparison against nullptr.
+     */
     [[nodiscard]] auto operator<=>(std::nullptr_t) const noexcept;
 
 private:
@@ -631,12 +752,445 @@ private:
 } // namespace rc
 ```
 
+## Non-Owning Observer Handle (`rc::weak_rc<T>`) {#sec-weak-rc-spec}
+
+`rc::weak_rc<T>` mirrors `std::weak_ptr<T>`:
+
+* Increments **only `m_cb_refs`** (keeping the `control_block` metadata alive)
+  and **never increments `strong_count`**.
+
+* Does **not** prevent `T` from being destroyed when the last `rc<T>` /
+  `locked_rc<T>` expires (`strong_count: 1 -> 0`) or when `~registry()` runs.
+
+* Calling `.lock()` atomically executes `m_cb->try_add_strong()` (`CAS` loop
+  requiring `strong_count > 0`), yielding a valid `rc<T>` if `T` is still alive
+  or an empty `rc<T>` (preserving `m_policy`) if expired or shut down.
+
+```c++
+namespace rc {
+
+/**
+ * @brief Non-owning observer handle for registry-managed resources.
+ *
+ * Holds a control-block reference (m_cb_refs) without contributing to
+ * strong_count. Does not keep the managed object alive when all rc<T> and
+ * locked_rc<T> handles expire or when ~registry() shuts down.
+ *
+ * @tparam T Managed type: single object U, unbounded array U[], bounded
+ *           array U[N], or type-erased void / const void.
+ */
+template <class T>
+class weak_rc {
+    static_assert(!std::is_reference_v<T>,
+                  "weak_rc<T> cannot hold a reference type");
+    static_assert(!std::is_function_v<T>,
+                  "weak_rc<T> cannot hold a function type");
+
+    template <class U>
+    friend class weak_rc;
+
+    template <class U>
+    friend class rc;
+
+    template <class U>
+    friend class locked_rc;
+
+public:
+    using element_type = std::remove_extent_t<T>;
+
+    constexpr weak_rc() noexcept = default;
+    constexpr weak_rc(std::nullptr_t) noexcept;
+
+    /**
+     * @brief Constructs a weak_rc<T> observing the resource managed by @p r.
+     */
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const rc<U>& r) noexcept;
+
+    /**
+     * @brief Constructs a weak_rc<T> observing the resource held by @p lr.
+     */
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const locked_rc<U>& lr) noexcept;
+
+    weak_rc(const weak_rc& other) noexcept;
+    weak_rc(weak_rc&& other) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(const weak_rc<U>& other) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc(weak_rc<U>&& other) noexcept;
+
+    constexpr ~weak_rc() noexcept;
+
+    weak_rc& operator=(const weak_rc& rhs) noexcept;
+    weak_rc& operator=(weak_rc&& rhs) noexcept;
+    weak_rc& operator=(std::nullptr_t) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const rc<U>& rhs) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const locked_rc<U>& rhs) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(const weak_rc<U>& rhs) noexcept;
+
+    template <class U>
+        requires details::compatible_pointer<U, T>
+    weak_rc& operator=(weak_rc<U>&& rhs) noexcept;
+
+    /**
+     * @brief Releases this observer's control-block reference.
+     */
+    constexpr void reset() noexcept;
+
+    /**
+     * @brief Swaps contents with @p other.
+     */
+    void swap(weak_rc& other) noexcept;
+
+    /**
+     * @brief Returns the invalid-access policy propagated when locking.
+     */
+    [[nodiscard]] policy get_policy() const noexcept;
+
+    /**
+     * @brief Returns the current number of strong handles (rc<T> and
+     *        locked_rc<T>) managing the resource, or 0 if expired/shut down.
+     */
+    [[nodiscard]] std::size_t use_count() const noexcept;
+
+    /**
+     * @brief Returns true if the observed resource has expired or been
+     *        invalidated by registry shutdown.
+     */
+    [[nodiscard]] bool expired() const noexcept;
+
+    /**
+     * @brief Atomically promotes this observer to a strong rc<T> if the
+     *        resource is still valid (strong_count > 0).
+     * @return Valid rc<T> if alive; otherwise an empty rc<T> preserving m_policy.
+     */
+    [[nodiscard]] rc<T> lock() const noexcept;
+
+    /**
+     * @brief Owner-based ordering comparison against weak_rc<U>, rc<U>, or
+     *        locked_rc<U> for associative container keys (std::owner_less).
+     */
+    template <class U>
+    [[nodiscard]] bool owner_before(const weak_rc<U>& other) const noexcept;
+
+    template <class U>
+    [[nodiscard]] bool owner_before(const rc<U>& other) const noexcept;
+
+    template <class U>
+    [[nodiscard]] bool owner_before(const locked_rc<U>& other) const noexcept;
+
+private:
+    details::control_block* m_cb = nullptr;
+    element_type* m_ptr = nullptr;
+    policy m_policy = policy::no_exceptions;
+};
+
+} // namespace rc
+```
+
+## Pointer Cast Utilities (`rc::*_pointer_cast`) {#sec-pointer-casts}
+
+Mirrors the standard C++ `std::shared_ptr` cast family
+(`[util.smartptr.shared.cast]`) using `rc<T>`'s public aliasing constructors—with
+**zero private member access** and **zero `friend` declarations** required:
+
+* **`rc::static_pointer_cast<T>(r)`:** Performs
+  `static_cast<typename rc<T>::element_type*>(r.get())` (supports downcast from
+  base to derived, `void*` recovery, and array element casts when valid).
+
+* **`rc::dynamic_pointer_cast<T>(r)`:** Performs a runtime
+  `dynamic_cast<typename rc<T>::element_type*>(r.get())` on single-object
+  handles where `U` is polymorphic and
+  `dynamic_cast<typename rc<T>::element_type*>(p)` is well-formed
+  (SFINAE-friendly).
+
+* **`rc::const_pointer_cast<T>(r)`:** Performs
+  `const_cast<typename rc<T>::element_type*>(r.get())` to add or remove
+  `const`/`volatile` qualification on the element pointer.
+
+* **`rc::reinterpret_pointer_cast<T>(r)`:** Performs
+  `reinterpret_cast<typename rc<T>::element_type*>(r.get())` for low-level type
+  reinterpretation while keeping the original `control_block` alive.
+
+**Shared Ownership & Policy Rules across All Four Casts:**
+
+* **Lvalue Overload (`const rc<U>&`):** Constructs `rc<T>(r, casted_ptr)` via
+  the aliasing copy constructor, atomically incrementing `strong_count` (and
+  `m_cb_refs`) and preserving `r`'s policy.
+
+* **Rvalue Overload (`rc<U>&&`):** Constructs `rc<T>(std::move(r), casted_ptr)`
+  via the aliasing move constructor, transferring `(m_cb, m_policy)` into
+  `rc<T>` with **zero atomic reference-count traffic** and resetting `r` to
+  empty.
+
+* **On Empty / Shut-Down Source Handle or `dynamic_cast` Mismatch:** Returns
+  `rc<T>(r, nullptr)` (constructing a truly empty `rc<T>` with `m_cb = nullptr`,
+  `m_ptr = nullptr` while copying `r.m_policy` via the public aliasing
+  constructor) without modifying `strong_count` or retaining an accidental
+  reference to `r`'s control block. For `dynamic_pointer_cast(rc<U>&& r)` when
+  `r` is valid (`r.get() != nullptr`) but `dynamic_cast` returns `nullptr`, `r`
+  is left **unmodified** (retaining ownership).
+
+```c++
+namespace rc {
+
+/**
+ * @brief Performs a static_cast on the managed pointer of a const rc<U>&.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 static_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> static_pointer_cast(const rc<U>& r) noexcept;
+
+/**
+ * @brief Move-enabled static_pointer_cast transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 static_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> static_pointer_cast(rc<U>&& r) noexcept;
+
+/**
+ * @brief Performs a polymorphic dynamic_cast on a single-object rc<U> handle.
+ */
+template <class T, class U>
+    requires (!std::is_array_v<T>) && (!std::is_array_v<U>) &&
+             (!std::is_void_v<T>) && (!std::is_void_v<U>) &&
+             (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+             std::is_polymorphic_v<U> &&
+             requires(typename rc<U>::element_type* p) {
+                 dynamic_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> dynamic_pointer_cast(const rc<U>& r) noexcept;
+
+/**
+ * @brief Move-enabled polymorphic dynamic_cast on a single-object rc<U> handle.
+ *        Leaves @p r untouched if @p r is valid and dynamic_cast fails.
+ */
+template <class T, class U>
+    requires (!std::is_array_v<T>) && (!std::is_array_v<U>) &&
+             (!std::is_void_v<T>) && (!std::is_void_v<U>) &&
+             (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+             std::is_polymorphic_v<U> &&
+             requires(typename rc<U>::element_type* p) {
+                 dynamic_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> dynamic_pointer_cast(rc<U>&& r) noexcept;
+
+/**
+ * @brief Performs a const_cast on the managed pointer of a const rc<U>&.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 const_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> const_pointer_cast(const rc<U>& r) noexcept;
+
+/**
+ * @brief Move-enabled const_pointer_cast transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 const_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> const_pointer_cast(rc<U>&& r) noexcept;
+
+/**
+ * @brief Performs a reinterpret_cast on the managed pointer of a const rc<U>&.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 reinterpret_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> reinterpret_pointer_cast(const rc<U>& r) noexcept;
+
+/**
+ * @brief Move-enabled reinterpret_pointer_cast transferring ownership without
+ *        atomic reference-count churn.
+ */
+template <class T, class U>
+    requires details::castable_handle_types<T, U> &&
+             requires(typename rc<U>::element_type* p) {
+                 reinterpret_cast<typename rc<T>::element_type*>(p);
+             }
+[[nodiscard]] rc<T> reinterpret_pointer_cast(rc<U>&& r) noexcept;
+
+} // namespace rc
+```
+
+## Intrusive Self-Handle Mixin (`rc::enable_rc_from_this<T>`) {#sec-enable-rc-from-this}
+
+Mirrors `std::enable_shared_from_this<T>` (`[util.smartptr.enab]`):
+
+* Allows an object of type `T` (publicly and unambiguously inheriting from
+  `rc::enable_rc_from_this<U>`, including when `T` is a `Derived` class and `U`
+  is a polymorphic `Base` class) managed by `rc::registry` (via `make_rc<T>` or
+  `adopt_rc<T>`) to safely obtain `rc<T>`, `rc<const T>`, `weak_rc<T>`, or
+  `weak_rc<const T>` instances referencing `*this`.
+
+* **Copy & Move Invariance:** Copy-constructing, move-constructing,
+  copy-assigning, or move-assigning a user class `T` deriving from
+  `enable_rc_from_this<T>` intentionally leaves `m_weak_this` untouched so each
+  managed instance retains its own control-block binding.
+
+* **`const`-Qualified Resource Binding (`make_rc<const T>` / `adopt_rc<const T>`):**
+  When `T` is `const Derived` and `U` is `Base`, `base->m_weak_this` has type
+  `weak_rc<Base>` (non-`const` `U`). Inside `enable_rc_from_this_access::bind`,
+  `base->m_weak_this` is initialized via
+  `const_pointer_cast<std::remove_cv_t<T>>(handle)` so `make_rc<const Derived>()`
+  and `adopt_rc<const Derived>()` bind cleanly while external callers still
+  only receive `rc<const Derived>` / `rc<const Base>`.
+
+* **SFINAE-Safe Base-Class & Ambiguity Detection:** `registry::register_block<T>()`
+  filters eligible types at compile time via a non-templated marker base
+  (`details::enable_rc_from_this_base`) and dispatches through
+  `details::enable_rc_from_this_access::bind(...)`. When inheritance is private,
+  protected, or ambiguous (when a class inherits from two distinct
+  `enable_rc_from_this<U>` subobjects, e.g. sibling bases
+  `struct Ambiguous : LeftSelfAware, RightSelfAware`, making
+  `Source::rc_from_this_type` ambiguous in C++ name lookup), the ellipsis
+  overload `bind(...)` is selected via SFINAE as a safe no-op without a hard
+  compile error.
+
+* **Unregistered / Post-Shutdown Behavior:** Calling `weak_from_this()` before
+  registration or after `~registry()` shutdown returns an empty/expired
+  `weak_rc<T>`; calling `rc_from_this()` unconditionally throws `rc::bad_weak_rc`
+  (matching `std::enable_shared_from_this::shared_from_this()`, because before
+  `register_block` binds `m_weak_this`, `m_weak_this.get_policy()` defaults to
+  `policy::no_exceptions` and could not reflect a `policy::exceptions` registry
+  inside `T::T(...)`).
+
+```c++
+namespace rc {
+
+namespace details {
+
+/**
+ * @brief Non-templated marker base enabling fast compile-time filtering for
+ *        enable_rc_from_this<T> detection inside registry::register_block.
+ */
+struct enable_rc_from_this_base {};
+
+/**
+ * @brief Friend helper deducing unambiguous, public enable_rc_from_this<U>
+ *        base subobjects with a SFINAE ellipsis fallback for private or
+ *        ambiguous inheritance.
+ */
+struct enable_rc_from_this_access {
+    template <class T, class Source>
+        requires requires(Source* s) {
+            static_cast<const enable_rc_from_this<
+                typename Source::rc_from_this_type>*>(s);
+        }
+    static void bind(const rc<T>& handle, Source* ptr) noexcept;
+
+    static void bind(...) noexcept;
+};
+
+} // namespace details
+
+/**
+ * @brief Mixin base class allowing an object managed by rc::registry to
+ *        obtain rc<T> and weak_rc<T> handles to itself.
+ *
+ * @tparam T Derived or base class type (CRTP), which must inherit publicly and
+ *           unambiguously from enable_rc_from_this<T>.
+ */
+template <class T>
+class enable_rc_from_this : private details::enable_rc_from_this_base {
+public:
+    using rc_from_this_type = T;
+
+protected:
+    constexpr enable_rc_from_this() noexcept = default;
+    constexpr enable_rc_from_this(const enable_rc_from_this&) noexcept;
+    constexpr enable_rc_from_this(enable_rc_from_this&&) noexcept;
+    constexpr enable_rc_from_this&
+    operator=(const enable_rc_from_this&) noexcept;
+    constexpr enable_rc_from_this&
+    operator=(enable_rc_from_this&&) noexcept;
+    ~enable_rc_from_this() = default;
+
+public:
+    /**
+     * @brief Returns a strong rc<T> sharing ownership of *this.
+     * @throws bad_weak_rc Unconditionally if *this is not managed by an
+     *                     active rc<T> (e.g., stack-allocated, inside
+     *                     constructor/destructor, or after ~registry()).
+     */
+    [[nodiscard]] rc<T> rc_from_this();
+
+    /**
+     * @brief Returns a strong rc<const T> sharing ownership of *this.
+     * @throws bad_weak_rc Unconditionally if *this is not managed by an
+     *                     active rc<T>.
+     */
+    [[nodiscard]] rc<const T> rc_from_this() const;
+
+    /**
+     * @brief Returns a non-owning weak_rc<T> observing *this.
+     */
+    [[nodiscard]] weak_rc<T> weak_from_this() noexcept;
+
+    /**
+     * @brief Returns a non-owning weak_rc<const T> observing *this.
+     */
+    [[nodiscard]] weak_rc<const T> weak_from_this() const noexcept;
+
+private:
+    friend struct details::enable_rc_from_this_access;
+    friend class registry;
+
+    mutable weak_rc<T> m_weak_this{};
+};
+
+} // namespace rc
+```
+
+**Control-Block Lifetime Invariant During Destruction:**
+When `T` is destroyed inside `destroy_resource()` (either during normal
+expiration `1 -> 0` or during `~registry()` shutdown), `T::~T()` invokes
+`~enable_rc_from_this<U>()`, which calls `m_weak_this.reset()` $\rightarrow$
+`cb->release_cb_ref()`. Because `release_strong()` and `~registry()` both
+retain their own `m_cb_ref` until *after* `destroy_resource()` finishes, `cb` is
+guaranteed to remain valid throughout `m_weak_this` destruction. Implementations
+must never call `release_cb_ref()` before `destroy_resource()`.
+
 ## Comparisons & Hashing (`std::hash`) {#sec-comparisons-hashing}
 
-* `operator==` and `operator<=>` compare the underlying `element_type*` pointers
-  (`get()`), matching `std::shared_ptr` semantics and allowing heterogeneous
-  comparisons (e.g., `rc<derived> == rc<base>`, `rc<void> == rc<int>`,
-  `rc<int[4]> == rc<int[]>`).
+* `operator==` and `operator<=>` on `rc<T>` and `locked_rc<T>` compare the
+  underlying `element_type*` pointers (`get()`), matching `std::shared_ptr`
+  semantics and allowing heterogeneous comparisons (e.g., `rc<derived> == rc<base>`,
+  `rc<void> == rc<int>`, `rc<int[4]> == rc<int[]>`).
+
+* `weak_rc<T>` omits `operator==` (avoiding expired handle equivalence pitfalls)
+  and provides `owner_before` comparing `m_cb` pointers via
+  `std::less<details::control_block*>{}` for associative containers.
 
 * `std::hash<rc::rc<T>>` and `std::hash<rc::locked_rc<T>>` specialize
   `std::hash` by hashing `handle.get()` via
@@ -754,13 +1308,25 @@ public:
 private:
     friend class details::control_block;
 
+    /**
+     * @brief Atomically inserts @p cb into m_blocks if not shutting down, or
+     *        destroys @p cb and reports shutdown otherwise.
+     */
     [[nodiscard]] details::control_block*
     insert_or_destroy(details::control_block* cb);
 
+    /**
+     * @brief Registers @p cb with the registry, wraps it in an rc<T>, and
+     *        binds enable_rc_from_this if @p T derives from it.
+     */
     template <class T>
     [[nodiscard]] rc<T> register_block(details::control_block* cb,
                                        std::remove_extent_t<T>* ptr);
 
+    /**
+     * @brief Unregisters @p cb on normal 1 -> 0 expiration or notifies
+     *        ~registry() if shutdown already detached @p cb.
+     */
     void unregister(details::control_block* cb) noexcept;
 
     policy m_policy;
@@ -779,10 +1345,10 @@ private:
 ## Design Overview {#sec-array-overview}
 
 Rather than defining separate partial class specializations for `rc<T[]>` and
-`rc<T[N]>`, `rc<T>` and `locked_rc<T>` (see [Section 5](#sec-handle-types))
-use a single primary class template parameterized by
-`using element_type = std::remove_extent_t<T>;` combined with C++20 `requires`
-clauses:
+`rc<T[N]>`, `rc<T>`, `locked_rc<T>`, and `weak_rc<T>` (see
+[Section 5](#sec-handle-types)) use a single primary class template
+parameterized by `using element_type = std::remove_extent_t<T>;` combined with
+C++20 `requires` clauses:
 
 * **Single Object (`rc<Texture>`):** `element_type` is `Texture`; exposes
   `operator->()` and `operator*()`.
@@ -838,7 +1404,7 @@ Matching C++20 `std::shared_ptr` (`[util.smartptr.shared]`, formalized in
     are destroyed in reverse order via `std::destroy_n`.
 
 * **`array_pointer_control_block<Element>`:** Used by `adopt_rc<T[]>(ptr)`
-  (see [Section 5.4](#sec-registry-spec)); `destroy_resource() noexcept`
+  (see [Section 5.7](#sec-registry-spec)); `destroy_resource() noexcept`
   invokes `delete[] m_ptr` while `~array_pointer_control_block()` is trivial
   (preventing double-deletion).
 
@@ -867,6 +1433,14 @@ concept compatible_pointer =
     ((std::is_array_v<U> || std::is_array_v<T>) &&
      std::convertible_to<U(*), T(*)>);
 
+/**
+ * @brief Constrains handle types eligible for rc::*_pointer_cast.
+ */
+template <class T, class U>
+concept castable_handle_types =
+    (!std::is_reference_v<T>) && (!std::is_reference_v<U>) &&
+    (!std::is_function_v<T>) && (!std::is_function_v<U>);
+
 } // namespace rc::details
 ```
 
@@ -892,10 +1466,7 @@ public:
      * @brief Constructs a control block with initial strong_count = 1 and
      *        m_cb_refs = 2 (1 for registry::m_blocks, 1 for initial rc<T>).
      */
-    control_block(registry* reg, policy p) noexcept
-        : m_state(strong_one | static_cast<uint64_t>(p)),
-          m_cb_refs(2),
-          m_registry(reg) {}
+    control_block(registry* reg, policy p) noexcept;
 
     virtual ~control_block() = default;
 
@@ -909,9 +1480,17 @@ public:
     /**
      * @brief Returns true if strong_count > 0 (acquire ordering).
      */
-    [[nodiscard]] bool is_valid() const noexcept {
-        return (m_state.load(std::memory_order_acquire) >> strong_shift) > 0;
-    }
+    [[nodiscard]] bool is_valid() const noexcept;
+
+    /**
+     * @brief Returns the current strong_count (0 if expired or shut down).
+     */
+    [[nodiscard]] std::size_t strong_count() const noexcept;
+
+    /**
+     * @brief Atomically increments m_cb_refs for weak_rc<T> observers.
+     */
+    void add_cb_ref() noexcept;
 
     /**
      * @brief Atomically increments strong_count (if > 0) and m_cb_refs.
@@ -963,7 +1542,8 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free,
 4. **If previous `strong_count == 1` (this thread transitioned `1 -> 0`):**
 
    * Retains its own `m_cb_refs` across steps (a)–(b) so `this` cannot be freed
-     while `unregister()` or `destroy_resource()` executes.
+     while `unregister()` or `destroy_resource()` executes (and while any
+     `enable_rc_from_this` `m_weak_this` member destroys its `weak_rc`).
 
    * **(a)** Calls `m_registry->unregister(this)`:
 
@@ -1016,8 +1596,8 @@ underlying subsystem is torn down immediately after `~registry()`:
      `uint64_t prev = cb->m_state.fetch_and(control_block::policy_mask, std::memory_order_acq_rel);`
 
    * **Case A (`(prev >> strong_shift) > 0`):** `~registry()` won invalidation
-     (`N -> 0`). Every existing `rc<T>` and `locked_rc<T>` now sees
-     `strong_count == 0` (invalidated). `~registry()` clears
+     (`N -> 0`). Every existing `rc<T>`, `locked_rc<T>`, and `weak_rc<T>` now
+     sees `strong_count == 0` (invalidated/expired). `~registry()` clears
      `cb->m_detached_by_shutdown = false` and decrements
      `--m_pending_unregisters` under `m_mutex`, immediately calls
      `cb->destroy_resource()` (with zero locks held and zero waiting), and
@@ -1116,8 +1696,7 @@ public:
      * @param mtx Reference to the subsystem's shutdown mutex (must outlive
      *            calls to with()).
      */
-    synchronized_rc(locked_rc<T> handle, Mutex& mtx) noexcept
-        : m_handle(std::move(handle)), m_mutex(&mtx) {}
+    synchronized_rc(locked_rc<T> handle, Mutex& mtx) noexcept;
 
     /**
      * @brief Executes @p fn(element_type&) under a shared lock if the
@@ -1132,24 +1711,17 @@ public:
      */
     template <class Fn>
         requires(!std::is_void_v<T>) && std::invocable<Fn, element_type&>
-    bool with(Fn&& fn) const {
-        if (!m_mutex) {
-            return false;
-        }
-        std::shared_lock lock(*m_mutex);
-        if (auto active = m_handle.lock()) {
-            std::invoke(std::forward<Fn>(fn), *active);
-            return true;
-        }
-        return false;
-    }
+    bool with(Fn&& fn) const;
 
     /**
      * @brief Returns the underlying locked_rc<T> handle.
      */
-    [[nodiscard]] const locked_rc<T>& underlying() const noexcept {
-        return m_handle;
-    }
+    [[nodiscard]] const locked_rc<T>& underlying() const noexcept;
+
+    /**
+     * @brief Returns a non-owning weak_rc<T> observing the underlying resource.
+     */
+    [[nodiscard]] weak_rc<T> weak() const noexcept;
 
 private:
     locked_rc<T> m_handle{};
@@ -1161,10 +1733,11 @@ private:
 
 ## Two-Tier Concurrency Guidance {#sec-concurrency-guidance}
 
-1. **Single-Threaded or Quiescent-Shutdown Subsystems:** Use `rc::rc<T>` and
-   `rc::locked_rc<T>` directly. Join worker threads (or stop task queues)
-   before destroying `rc::registry`; `locked_rc<T>::lock()` safely guards
-   against handles lingering in data structures after shutdown.
+1. **Single-Threaded or Quiescent-Shutdown Subsystems:** Use `rc::rc<T>`,
+   `rc::locked_rc<T>`, and `rc::weak_rc<T>` directly. Join worker threads (or
+   stop task queues) before destroying `rc::registry`; `locked_rc<T>::lock()` and
+   `weak_rc<T>::lock()` safely guard against handles lingering in data
+   structures after shutdown.
 
 2. **Asynchronous / Uncoordinated Multi-Threaded Shutdown:** Wrap worker
    handles in `rc::synchronized_rc<T>` sharing a subsystem `std::shared_mutex`,
@@ -1175,12 +1748,12 @@ private:
    auto reg = std::make_unique<rc::registry>(rc::policy::exceptions);
    rc::synchronized_rc<texture> worker_tex{reg->make_rc<texture>("albedo.png"),
                                            shutdown_mtx};
-   
+
    // Worker thread: concurrent readers run without blocking each other
    worker_tex.with([](texture& tex) {
        tex.bind(0);
    });
-   
+
    // Shutdown thread: drains in-flight with() scopes, then tears down
    // immediately
    {
@@ -1193,8 +1766,9 @@ private:
 ## Thread-Safety Contract for `registry` Destruction (`~registry()`) {#sec-registry-destruction-contract}
 
 * `~registry()` safely serializes against concurrent handle releases
-  (`rc<T>::~rc()`, `locked_rc<T>::~locked_rc()`, `reset()`, and `unregister()`)
-  via `m_mutex`, `m_pending_unregisters`, and `m_unregister_cv`.
+  (`rc<T>::~rc()`, `locked_rc<T>::~locked_rc()`, `weak_rc<T>::~weak_rc()`,
+  `reset()`, and `unregister()`) via `m_mutex`, `m_pending_unregisters`, and
+  `m_unregister_cv`.
 
 * Concurrent calls to `make_rc()` or `adopt_rc()` are safely serialized against
   `~registry()` **only while the caller guarantees that `~registry()` does not
@@ -1208,9 +1782,8 @@ private:
 
 1. **Allocate & Construct Outside `m_mutex`:**
 
-   * `make_rc` (see [Section 5.4](#sec-registry-spec)) allocates
-     `in_place_control_block<T>` (or  
-     `array_in_place_control_block<Element>`,
+   * `make_rc` (see [Section 5.7](#sec-registry-spec)) allocates
+     `in_place_control_block<T>` (or `array_in_place_control_block<Element>`,
      see [Section 6.3](#sec-array-allocation)) and constructs `T` (or
      `T[count]`) before acquiring `m_mutex`. User constructors can freely call
      back into `registry` without deadlocking.
@@ -1228,6 +1801,9 @@ private:
 
    * If `m_shutting_down == false`, assigns `cb->m_registry_index = m_blocks.size()`,
      appends `cb` via `m_blocks.push_back(cb)`, and returns the valid `rc<T>`.
+     If `std::remove_cv_t<T>` publicly and unambiguously derives from
+     `enable_rc_from_this<U>`, `register_block<T>` binds `m_weak_this` on the
+     newly created resource (see [Section 5.5](#sec-enable-rc-from-this)).
 
    * If `m_shutting_down == true` (or if `m_blocks.push_back` throws
      `std::bad_alloc`), releases `m_mutex`, calls
@@ -1252,14 +1828,37 @@ vertices[0] = 1.0f; // Direct array subscript access
 rc::rc<void> keep_alive = vertices;
 ```
 
-## Pre-Access Validity Gate (`rc::locked_rc<T>`) {#sec-usage-locked}
+## Pre-Access Validity Gate (`rc::locked_rc<T>`) & Non-Owning Observer (`rc::weak_rc<T>`) {#sec-usage-locked}
 
 ```c++
 rc::locked_rc<texture> guarded = tex.locked(); // or implicit: guarded = tex;
+rc::weak_rc<texture> observer = tex.weak();    // does NOT keep texture alive
 
 if (auto active = guarded.lock()) {
     active->bind(0);
 } // Releases temporary strong ref on scope exit
+
+if (auto promoted = observer.lock()) {
+    promoted->bind(1);
+}
+```
+
+## Pointer Casts & `enable_rc_from_this<T>` {#sec-usage-casts-self}
+
+```c++
+struct Node : rc::enable_rc_from_this<Node> {
+    virtual ~Node() noexcept = default;
+    rc::rc<Node> clone_handle() { return rc_from_this(); }
+};
+
+struct MeshNode : Node {
+    void render() {}
+};
+
+rc::rc<Node> node = reg.make_rc<MeshNode>();
+if (auto mesh = rc::dynamic_pointer_cast<MeshNode>(node)) {
+    mesh->render();
+}
 ```
 
 # Compile-Time Invariants & Exception Safety {#sec-invariants}
@@ -1269,11 +1868,12 @@ if (auto active = guarded.lock()) {
   `m_cb_refs` (see [Section 8.1](#sec-control-block-base)).
 
 * **Nothrow Handle Operations:** All constructors, assignments, `swap()`,
-  `reset()`, `lock()`, `get()`, `operator bool()`, and destructors on `rc<T>`
-  and `locked_rc<T>` are `noexcept` (`std::is_nothrow_*_v`).
+  `reset()`, `lock()`, `get()`, `operator bool()`, `owner_before()`, and
+  destructors on `rc<T>`, `locked_rc<T>`, and `weak_rc<T>` are `noexcept`
+  (`std::is_nothrow_*_v`), as are `rc::*_pointer_cast`.
 
 * **Nothrow Resource Destruction:** Enforced via `std::destructible<Element>`
-  on `make_rc` / `adopt_rc` (see [Section 5.4](#sec-registry-spec)) and
+  on `make_rc` / `adopt_rc` (see [Section 5.7](#sec-registry-spec)) and
   `static_assert(std::is_nothrow_destructible_v<Element>)` inside every
   concrete control block.
 
@@ -1282,10 +1882,11 @@ if (auto active = guarded.lock()) {
 The architectural questions raised during initial review have been resolved and
 verified in the implementation and test suites:
 
-1. **Resolved `locked_rc` vs. Shutdown Lifetime Semantics:**
+1. **Resolved `locked_rc` vs. `weak_rc` vs. Shutdown Lifetime Semantics:**
    `locked_rc<T>` shares strong ownership (`strong_count`) during normal
    registry operation so resources remain alive until all `rc<T>` and
-   `locked_rc<T>` handles expire, while `~registry()` forcefully zeroes
+   `locked_rc<T>` handles expire, `weak_rc<T>` provides a true non-owning
+   observer (`m_cb_refs` only), and `~registry()` forcefully zeroes
    `strong_count` (`N -> 0`) across all active blocks so shutdown never blocks
    and leaves zero zombie resources.
 
@@ -1308,10 +1909,10 @@ verified in the implementation and test suites:
 
 # Design Review History, Accepted Fixes & Rejected Alternatives {#sec-review-history}
 
-Across three formal technical reviews (`technical_review.md`,
-`technical_review_v2.md`, `technical_review_v3.md`, and `concepts_review.md`),
-the architecture was iteratively hardened and simplified. Key accepted fixes and
-rejected alternatives are summarized below.
+Across four formal technical reviews (`technical_review.md`,
+`technical_review_v2.md`, `technical_review_v3.md`, `technical_review_v4.md`,
+and `concepts_review.md`), the architecture was iteratively hardened and
+simplified. Key accepted fixes and rejected alternatives are summarized below.
 
 ## Accepted Architectural & Concurrency Fixes {#sec-accepted-fixes}
 
@@ -1319,7 +1920,8 @@ rejected alternatives are summarized below.
   Separated 63-bit `strong_count` (packed with `policy` in `m_state`) from
   `m_cb_refs`, and required `release_strong()` to retain its own `m_cb_ref`
   until after `unregister()` and `destroy_resource()` complete so control blocks
-  are never freed prematurely under concurrent teardown.
+  are never freed prematurely under concurrent teardown (including during
+  `enable_rc_from_this` `m_weak_this` destruction).
 
 * **Out-of-Lock Factory Construction (`make_rc` / `adopt_rc`):**
   Moved `T::T(...)` and array element construction completely outside
@@ -1346,6 +1948,15 @@ rejected alternatives are summarized below.
   `m_detached_by_shutdown` synchronized under `m_mutex` to guarantee an exact
   1-to-1 shutdown drain that passes cleanly under Valgrind, ASan, and TSan.
 
+* **Full Smart-Pointer API Parity (`weak_rc<T>`, Aliasing Constructors, `*_pointer_cast`, & `enable_rc_from_this<T>`):**
+  Added non-owning `rc::weak_rc<T>` (with `owner_before`), public aliasing
+  copy/move constructors on `rc<T>`, null-pointer guards on `rc<T>::operator bool()` /
+  `operator->()` / `operator[]()` (preventing null dereferences on null-aliased
+  handles and failed `dynamic_pointer_cast` results), SFINAE-constrained
+  `rc::*_pointer_cast` utilities delegating cleanly to `rc<T>(r, nullptr)` with
+  zero private member accesses, and SFINAE-safe `rc::enable_rc_from_this<T>`
+  supporting polymorphic base-class mixins and `const`-qualified resources.
+
 ## Rejected Ideas & Evaluated Alternatives {#sec-rejected-alternatives}
 
 * **Blocking Pin-Count Shutdown (`active_pins` + `m_state.wait()`):**
@@ -1356,19 +1967,18 @@ rejected alternatives are summarized below.
   `strong_count` zeroing (`N -> 0`) and immediate `destroy_resource()` on
   shutdown (see [Section 8.3](#sec-shutdown)).
 
-* **Non-Owning `weak_rc<T>` & `rc::policy::locked_rc` Enum Mode:**
-  *Rejected.* Naming the guarded handle `weak_rc<T>` implied `std::weak_ptr`
-  non-owning semantics when the handle intentionally contributes to
-  `strong_count` during normal operation; encoding handle gating inside
-  `rc::policy` also blurred error-policy vs. handle-type responsibilities.
-  Renamed to `rc::locked_rc<T>` as an orthogonal opt-in handle type alongside
+* **Replacing `std::weak_ptr` Semantics with Only `locked_rc<T>` (`rc::policy::locked_rc`):**
+  *Rejected.* `locked_rc<T>` intentionally contributes to `strong_count` during
+  normal operation to act as a strong pre-access validity gate, whereas
+  `rc::weak_rc<T>` is provided separately as a true non-owning observer (`m_cb_refs`
+  only) to break reference cycles. Both exist as orthogonal handle types alongside
   `rc::synchronized_rc<T, Mutex>`.
 
 * **Pointer Bit-Tagging for Empty Handle Policy:**
   *Rejected.* Packing the `rc::policy` flag into low alignment bits of `T*`
   failed for 1-byte aligned types (`rc<char>`, `rc<std::byte>`) and lost policy
   state on empty handles. Replaced with an explicit `policy m_policy` member on
-  `rc<T>` / `locked_rc<T>` and bit `0` of `control_block::m_state`.
+  `rc<T>` / `locked_rc<T>` / `weak_rc<T>` and bit `0` of `control_block::m_state`.
 
 * **C++20 `std::atomic<bool>::wait()` (`m_unregistered`) for Case B Drain:**
   *Rejected.* Waiting on a per-block `std::atomic<bool> m_unregistered` caused
