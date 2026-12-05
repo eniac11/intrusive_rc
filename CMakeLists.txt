@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.1)
-project(intrusive_rc VERSION 0.1.0)
+project(intrusive_rc VERSION 0.2.0)
 
 include(CTest)
 find_package(GTest)
